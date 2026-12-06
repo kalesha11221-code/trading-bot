@@ -8,25 +8,28 @@ import db_helper
 import requests
 import streamlit as st
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=20, show_spinner=False)
 def get_render_state():
-    try:
-        url = "https://trading-bot-leaw.onrender.com"
-        resp = requests.get(url, timeout=5)
-        if resp.status_code == 200:
-            data = resp.json()
-            if isinstance(data, dict):
-                if "trades_log" in data and data["trades_log"]:
-                    try:
-                        db_helper.merge_csv_data(data["trades_log"], is_futures=False)
-                    except: pass
-                if "fo_trades_log" in data and data["fo_trades_log"]:
-                    try:
-                        db_helper.merge_csv_data(data["fo_trades_log"], is_futures=True)
-                    except: pass
-            return data
-    except Exception as e:
-        pass
+    worker_urls = [u for u in [os.getenv("BOT_WORKER_URL", "").strip(), "https://trading-bot-leaw.onrender.com", "https://antigravity-trading-bot.onrender.com"] if u]
+    for url in worker_urls:
+        try:
+            resp = requests.get(url, timeout=1.5)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    if "trades_log" in data and data["trades_log"]:
+                        try:
+                            db_helper.merge_csv_data(data["trades_log"], is_futures=False)
+                        except Exception:
+                            pass
+                    if "fo_trades_log" in data and data["fo_trades_log"]:
+                        try:
+                            db_helper.merge_csv_data(data["fo_trades_log"], is_futures=True)
+                        except Exception:
+                            pass
+                    return data
+        except Exception:
+            pass
     return None
 
 RENDER_STATE = get_render_state()

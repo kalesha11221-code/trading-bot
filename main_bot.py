@@ -1,149 +1,137 @@
+import json
+import os
 import threading
 import time
-import os
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import binance_bot
-import futures_bot
-import db_helper
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-print("Starting 24/7 Trading Bot Backend Worker (Render Web Service)...", flush=True)
+import binance_bot
+import db_helper
+import futures_bot
+
+print("Starting 24/7 Trading Bot Backend Worker (Cloud Web Service)...", flush=True)
 try:
     db_helper.sync_cloud_to_local(is_futures=False)
     db_helper.sync_cloud_to_local(is_futures=True)
 except Exception as e:
     print(f"Startup cloud restore info: {e}", flush=True)
 
-class DummyHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        import json
-        import os
-        import db_helper
-        
-        # 🔄 REMOTE ZERO RESET TRIGGER (Futures, Spot, or All)
-        if self.path in ('/reset', '/reset_all'):
-            self.send_response(200)
-            self.send_header("Content-type", "application/json; charset=utf-8")
-            self.end_headers()
-            try:
-                db_helper.reset_trade_history(is_futures=False)
-                db_helper.reset_trade_history(is_futures=True)
-                db_helper.save_state('dca_state', {})
-                db_helper.save_state('fo_state', {})
-                msg = {"status": "SUCCESS", "message": "All trade history and states reset successfully!"}
-                self.wfile.write(json.dumps(msg, ensure_ascii=False, indent=4).encode('utf-8'))
-                return
-            except Exception as e:
-                self.wfile.write(json.dumps({"status": "ERROR", "error": str(e)}).encode('utf-8'))
-                return
 
-        if self.path == '/reset_futures':
-            self.send_response(200)
-            self.send_header("Content-type", "application/json; charset=utf-8")
-            self.end_headers()
-            try:
-                db_helper.reset_trade_history(is_futures=True)
-                db_helper.save_state('fo_state', {})
-                msg = {"status": "SUCCESS", "message": "Futures trade history reset successfully!"}
-                self.wfile.write(json.dumps(msg, ensure_ascii=False, indent=4).encode('utf-8'))
-                return
-            except Exception as e:
-                self.wfile.write(json.dumps({"status": "ERROR", "error": str(e)}).encode('utf-8'))
-                return
+class BotWebHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        # Suppress noisy routine /health logs while keeping error logs visible
+        if args and "/health" in str(args[0]):
+            return
+        super().log_message(format, *args)
 
-        if self.path == '/reset_spot':
-            self.send_response(200)
-            self.send_header("Content-type", "application/json; charset=utf-8")
-            self.end_headers()
-            try:
-                db_helper.reset_trade_history(is_futures=False)
-                db_helper.save_state('dca_state', {})
-                msg = {"status": "SUCCESS", "message": "Spot trade history reset successfully!"}
-                self.wfile.write(json.dumps(msg, ensure_ascii=False, indent=4).encode('utf-8'))
-                return
-            except Exception as e:
-                self.wfile.write(json.dumps({"status": "ERROR", "error": str(e)}).encode('utf-8'))
-                return
-
-        # 🔄 REMOTE STRICT MODE SWITCH (Angel Real Money vs Virtual Paper)
-        if self.path.startswith('/set_mode'):
-            self.send_response(200)
-            self.send_header("Content-type", "application/json; charset=utf-8")
-            self.end_headers()
-            try:
-                import urllib.parse
-                parsed = urllib.parse.urlparse(self.path)
-                params = urllib.parse.parse_qs(parsed.query)
-                new_mode = params.get('mode', ['ANGEL_ONE_LIVE'])[0]
-                db_helper.save_state('trading_mode', {'mode': new_mode})
-                with open('trading_mode.txt', 'w', encoding='utf-8') as f:
-                    f.write(new_mode)
-                if "Angel" in new_mode:
-                    # In Real Money Angel mode: Instantly purge all virtual crypto positions!
-                    db_helper.save_state('fo_state', {})
-                    cur_dca = db_helper.get_state('dca_state', {})
-                    clean_dca = {k: v for k, v in cur_dca.items() if not k.endswith('-USD')}
-                    db_helper.save_state('dca_state', clean_dca)
-                msg = {"status": "SUCCESS", "mode": new_mode, "message": f"Trading mode locked to {new_mode}"}
-                self.wfile.write(json.dumps(msg, ensure_ascii=False, indent=4).encode('utf-8'))
-                return
-            except Exception as e:
-                self.wfile.write(json.dumps({"status": "ERROR", "error": str(e)}).encode('utf-8'))
-                return
-
-        self.send_response(200)
+    def _send_json(self, code, payload):
+        self.send_response(code)
         self.send_header("Content-type", "application/json; charset=utf-8")
         self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+
+    def do_GET(self):
+        # Fast health check for Render / Koyeb / Railway / UptimeRobot
+        if self.path == "/health":
+            self._send_json(200, {
+                "status": "ok",
+                "mode": binance_bot.get_current_trading_mode(),
+                "heartbeat": db_helper.get_state("bot_heartbeat", {}),
+            })
+            return
+
+        # Remote Reset Routes
+        if self.path in ("/reset", "/reset_all"):
+            try:
+                db_helper.reset_trade_history(is_futures=False)
+                db_helper.reset_trade_history(is_futures=True)
+                db_helper.save_state("dca_state", {})
+                db_helper.save_state("fo_state", {})
+                self._send_json(200, {"status": "SUCCESS", "message": "All trade history and states reset successfully!"})
+            except Exception as e:
+                self._send_json(500, {"status": "ERROR", "error": str(e)})
+            return
+
+        if self.path == "/reset_futures":
+            try:
+                db_helper.reset_trade_history(is_futures=True)
+                db_helper.save_state("fo_state", {})
+                self._send_json(200, {"status": "SUCCESS", "message": "Futures trade history reset successfully!"})
+            except Exception as e:
+                self._send_json(500, {"status": "ERROR", "error": str(e)})
+            return
+
+        if self.path == "/reset_spot":
+            try:
+                db_helper.reset_trade_history(is_futures=False)
+                db_helper.save_state("dca_state", {})
+                self._send_json(200, {"status": "SUCCESS", "message": "Spot trade history reset successfully!"})
+            except Exception as e:
+                self._send_json(500, {"status": "ERROR", "error": str(e)})
+            return
+
+        # Remote Trading Mode Switch
+        if self.path.startswith("/set_mode"):
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                params = urllib.parse.parse_qs(parsed.query)
+                new_mode = params.get("mode", ["ANGEL_VIRTUAL"])[0]
+                db_helper.save_state("trading_mode", {"mode": new_mode})
+                with open("trading_mode.txt", "w", encoding="utf-8") as f:
+                    f.write(new_mode)
+                if "angel" in new_mode.lower():
+                    db_helper.save_state("fo_state", {})
+                    cur_dca = db_helper.get_state("dca_state", {})
+                    if isinstance(cur_dca, dict):
+                        clean_dca = {k: v for k, v in cur_dca.items() if not k.endswith("-USD")}
+                        db_helper.save_state("dca_state", clean_dca)
+                self._send_json(200, {"status": "SUCCESS", "mode": new_mode, "message": f"Trading mode locked to {new_mode}"})
+            except Exception as e:
+                self._send_json(500, {"status": "ERROR", "error": str(e)})
+            return
+
+        # Default Status Snapshot for Dashboard Sync
         try:
-            import json
-            import os
-            import db_helper
-            
             db_conn = db_helper.get_mongo_db()
             mongo_link = "Connected - Cloud Persistent Storage (Zero Data Loss)" if db_conn is not None else "Local Storage Fallback"
-            out = {"status": "Trading Bot is running 24/7 on Render...", "MongoDB_Link": mongo_link}
-            
-            if os.path.exists("bot_heartbeat.json"):
-                with open("bot_heartbeat.json", "r") as f:
-                    out["heartbeat"] = json.load(f)
-            else:
-                out["heartbeat"] = "No heartbeat file found locally"
-                
-            out["dca_state"] = db_helper.get_state("dca_state", {})
-            out["fo_state"] = db_helper.get_state("fo_state", {})
-                    
-            if os.path.exists("live_scan_status.json"):
-                with open("live_scan_status.json", "r") as f:
-                    out["scan_status"] = json.load(f)
-                    
-            # Always return complete, authoritative persistent trade logs
-            out["trades_log"] = db_helper.get_trade_history_csv(is_futures=False)
-            out["fo_trades_log"] = db_helper.get_trade_history_csv(is_futures=True)
-                    
-            self.wfile.write(json.dumps(out, indent=4).encode('utf-8'))
+            out = {
+                "status": "Trading Bot is running 24/7 in Cloud...",
+                "MongoDB_Link": mongo_link,
+                "heartbeat": db_helper.get_state("bot_heartbeat", {}),
+                "dca_state": db_helper.get_state("dca_state", {}),
+                "fo_state": db_helper.get_state("fo_state", {}),
+                "scan_status": db_helper.get_state("live_scan_status", {}),
+                "trades_log": db_helper.get_trade_history_csv(is_futures=False),
+                "fo_trades_log": db_helper.get_trade_history_csv(is_futures=True),
+            }
+            self._send_json(200, out)
         except Exception as e:
-            self.wfile.write(f'{{"error": "{str(e)}"}}'.encode('utf-8'))
+            self._send_json(500, {"error": str(e)})
+
 
 def run_dummy_server():
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(('0.0.0.0', port), DummyHandler)
-    print(f"Web service started on port {port}", flush=True)
+    server = ThreadingHTTPServer(("0.0.0.0", port), BotWebHandler)
+    print(f"Cloud Bot Web Service started on port {port}", flush=True)
     server.serve_forever()
+
 
 def run_spot():
     while True:
         try:
-            print("Starting Spot Bot...", flush=True)
+            print("Starting Spot/Equity AI Trading Engine...", flush=True)
             binance_bot.run_bot_loop()
         except Exception as e:
             print(f"Spot Bot Error: {e}", flush=True)
             time.sleep(10)
 
+
 def run_futures():
     while True:
         try:
             mode = binance_bot.get_current_trading_mode()
-            if mode == "ANGEL_ONE_LIVE":
-                # Binance trading is paused when Angel One Live Indian stocks mode is active
+            if "ANGEL" in mode.upper():
+                # Crypto futures trading stays paused while Angel One NSE mode is active
                 time.sleep(30)
                 continue
             print("Starting Futures Bot...", flush=True)
@@ -152,33 +140,34 @@ def run_futures():
             print(f"Futures Bot Error: {e}", flush=True)
             time.sleep(10)
 
+
 def keep_alive_worker():
-    """24/7 Anti-Sleep Keep-Alive Engine: Pings Render and Streamlit every 2 minutes"""
+    """Anti-Sleep Keep-Alive Engine: Pings self /health and Streamlit Cloud every 2 minutes."""
     import requests
-    print("Anti-Sleep Keep-Alive Engine Started (24/7 Ping)...", flush=True)
+
+    self_url = os.environ.get("RENDER_EXTERNAL_URL", "https://trading-bot-leaw.onrender.com").rstrip("/")
+    print(f"Anti-Sleep Keep-Alive Engine Started (target: {self_url}/health)...", flush=True)
     time.sleep(15)
     while True:
         try:
-            # 1. Ping Render itself to prevent sleep
-            requests.get("https://trading-bot-leaw.onrender.com", timeout=15)
+            requests.get(f"{self_url}/health", timeout=10)
         except Exception:
             pass
         try:
-            # 2. Ping Streamlit Cloud dashboard to prevent inactivity sleep
-            requests.get("https://trading-bot-doea47tp79egvycwajfnjq.streamlit.app", timeout=15)
+            requests.get("https://trading-bot-doea47tp79egvycwajfnjq.streamlit.app", timeout=10)
         except Exception:
             pass
         time.sleep(120)
 
+
 if __name__ == "__main__":
     t1 = threading.Thread(target=run_spot, daemon=True)
     t1.start()
-    
+
     t2 = threading.Thread(target=run_futures, daemon=True)
     t2.start()
-    
+
     t3 = threading.Thread(target=keep_alive_worker, daemon=True)
     t3.start()
-    
-    run_dummy_server()
 
+    run_dummy_server()
