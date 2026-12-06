@@ -129,12 +129,7 @@ def run_spot():
 def run_futures():
     while True:
         try:
-            mode = binance_bot.get_current_trading_mode()
-            if "ANGEL" in mode.upper():
-                # Crypto futures trading stays paused while Angel One NSE mode is active
-                time.sleep(30)
-                continue
-            print("Starting Futures Bot...", flush=True)
+            print("Starting Dual-Market AI Futures Engine...", flush=True)
             futures_bot.run_futures_bot()
         except Exception as e:
             print(f"Futures Bot Error: {e}", flush=True)

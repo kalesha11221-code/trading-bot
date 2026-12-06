@@ -21,25 +21,31 @@ def analyze_pattern_future(df):
             return 0.0
 
         cur = closes[-10:]
-        if cur[0] <= 0:
+        if cur[0] <= 0 or not np.all(np.isfinite(cur)):
             return 0.0
         cur_norm = cur / cur[0]
 
-        best_score = float('inf')
-        best_return = 0.0
         limit = len(closes) - 20
-        for i in range(10, limit):
-            base = closes[i]
-            if base <= 0:
-                continue
-            hist_norm = closes[i:i + 10] / base
-            diff = float(np.sum((cur_norm - hist_norm) ** 2))
-            if diff < best_score:
-                best_score = diff
-                end_p = closes[i + 9]
-                if end_p > 0:
-                    best_return = ((closes[i + 15] - end_p) / end_p) * 100.0
-        return round(best_return, 3)
+        if limit <= 10:
+            return 0.0
+
+        idx = np.arange(10, limit)[:, None] + np.arange(10)
+        windows = closes[idx]
+        bases = windows[:, 0]
+        valid = (bases > 0) & np.all(np.isfinite(windows), axis=1)
+        if not np.any(valid):
+            return 0.0
+
+        valid_indices = np.flatnonzero(valid) + 10
+        hist_norm = windows[valid] / bases[valid, None]
+        diffs = np.sum((hist_norm - cur_norm) ** 2, axis=1)
+
+        best_i = int(valid_indices[int(np.argmin(diffs))])
+        end_p = closes[best_i + 9]
+        if end_p > 0 and np.isfinite(closes[best_i + 15]):
+            best_return = ((closes[best_i + 15] - end_p) / end_p) * 100.0
+            return round(float(best_return), 3)
+        return 0.0
     except Exception:
         return 0.0
 
@@ -57,6 +63,8 @@ except Exception:
 
 import concurrent.futures
 import threading
+import socket
+import uuid
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 import numpy as np
@@ -64,6 +72,95 @@ import numpy as np
 # Global Threading Lock for safe file writing
 file_lock = threading.Lock()
 order_placement_lock = threading.Lock()
+_state_cache_lock = threading.Lock()
+_state_cache = {}
+_INSTANCE_ID = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+
+def _get_cached_state(collection_name, default_val=None, ttl=60.0):
+    """Short-TTL thread-safe MongoDB state cache to avoid hammering Atlas inside hot symbol loops."""
+    now_ts = time.time()
+    with _state_cache_lock:
+        entry = _state_cache.get(collection_name)
+        if entry and (now_ts - entry[0]) < ttl:
+            return entry[1]
+    val = db_helper.get_state(collection_name, default_val)
+    with _state_cache_lock:
+        _state_cache[collection_name] = (now_ts, val)
+    return val
+
+def _get_bot_settings():
+    """Load trading settings with 30s cache, preferring MongoDB cloud state so dashboard edits sync live."""
+    now_ts = time.time()
+    with _state_cache_lock:
+        entry = _state_cache.get("__bot_settings__")
+        if entry and (now_ts - entry[0]) < 30.0:
+            return entry[1]
+    s_data = {}
+    for db_key in ('bot_settings', 'settings'):
+        try:
+            m_set = db_helper.get_state(db_key, {})
+            if isinstance(m_set, dict) and m_set:
+                s_data = m_set
+                break
+        except Exception:
+            pass
+    if not s_data and os.path.exists('settings.json'):
+        try:
+            with open('settings.json', 'r', encoding='utf-8') as f_s:
+                s_data = json.load(f_s)
+        except Exception:
+            s_data = {}
+    with _state_cache_lock:
+        _state_cache["__bot_settings__"] = (now_ts, s_data)
+    return s_data
+
+def acquire_or_renew_leader_lease(ttl_seconds=45):
+    """
+    Distributed MongoDB leader election so Render + Streamlit + local processes NEVER run
+    two competing bot loops or fire duplicate BUY/SELL orders at the same time.
+    """
+    try:
+        curr_db = db_helper.get_mongo_db()
+        if curr_db is None:
+            return True
+        now_ts = time.time()
+        new_exp = now_ts + ttl_seconds
+        from pymongo import ReturnDocument
+        doc = curr_db["bot_leader_lease"].find_one_and_update(
+            {
+                "_id": "leader",
+                "$or": [
+                    {"owner": _INSTANCE_ID},
+                    {"expires_at": {"$lt": now_ts}},
+                    {"expires_at": {"$exists": False}},
+                ],
+            },
+            {
+                "$set": {
+                    "owner": _INSTANCE_ID,
+                    "expires_at": new_exp,
+                    "updated_at": get_ist_now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            },
+            upsert=False,
+            return_document=ReturnDocument.AFTER,
+        )
+        if doc and doc.get("owner") == _INSTANCE_ID:
+            return True
+        if curr_db["bot_leader_lease"].find_one({"_id": "leader"}) is None:
+            curr_db["bot_leader_lease"].insert_one({
+                "_id": "leader",
+                "owner": _INSTANCE_ID,
+                "expires_at": new_exp,
+                "updated_at": get_ist_now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            return True
+        return False
+    except Exception as e:
+        # DuplicateKeyError means another worker concurrently grabbed an uncreated lease -> standby
+        if "E11000" in str(e) or "DuplicateKey" in str(e):
+            return False
+        return True
 
 import requests
 import yfinance as yf
@@ -439,7 +536,7 @@ macro_trends = {}
 last_exit_times = {}
 
 # 🌐 NIFTY 50 MOTHER MARKET CONFLUENCE (Indian Market Regime Filter)
-nifty_regime_cache = {'timestamp': 0, 'status': 'NEUTRAL', 'thought': ''}
+nifty_regime_cache = {'timestamp': 0, 'status': 'NEUTRAL', 'thought': '', 'day_ret': 0.0}
 
 def get_nifty_market_regime():
     global nifty_regime_cache
@@ -456,6 +553,16 @@ def get_nifty_market_regime():
         c_now = float(df_n['close'].iloc[-1])
         c_prev = float(df_n['close'].iloc[-15])
         pct_change = ((c_now - c_prev) / c_prev) * 100.0
+        nifty_day_ret = 0.0
+        try:
+            ts_n = pd.to_datetime(df_n['timestamp'])
+            n_today = df_n[ts_n.dt.date == get_ist_now().date()]
+            if not n_today.empty:
+                n_open = float(n_today['open'].iloc[0])
+                if n_open > 0:
+                    nifty_day_ret = ((c_now - n_open) / n_open) * 100.0
+        except Exception:
+            nifty_day_ret = 0.0
         
         # Severe Market Crash Guard: If Nifty drops > 0.60% in 15 mins, hold back new buys
         if pct_change <= -0.60:
@@ -471,7 +578,7 @@ def get_nifty_market_regime():
             status = 'NEUTRAL'
             thought = f"⚪ [NIFTY STABLE]: నిఫ్టీ 50 స్థిరంగా కన్సాలిడేషన్ లో ఉంది ({pct_change:+.2f}%)."
             
-        nifty_regime_cache = {'timestamp': now_ts, 'status': status, 'thought': thought}
+        nifty_regime_cache = {'timestamp': now_ts, 'status': status, 'thought': thought, 'day_ret': round(nifty_day_ret, 3)}
         return status, thought
     except Exception:
         return 'NEUTRAL', 'Nifty 50 న్యూట్రల్ గా ఉంది.'
@@ -538,12 +645,14 @@ def fetch_data(sym):
         except Exception:
             pass
 
-    # 3. Direct Yahoo v8 Chart API (Bypasses crumb requirement on Cloud IP addresses)
+    # 3. Direct Yahoo v8 Chart API (IST-normalized & aligned 5m timeframe for NSE equities)
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
         'Accept': 'application/json'
     }
-    for interval, rng in [('1m', '5d'), ('5m', '5d'), ('15m', '5d'), ('1d', '1mo')]:
+    is_ind_feed = sym.endswith('.NS') or sym.endswith('.BO') or sym.startswith('^')
+    fetch_plan = [('5m', '10d'), ('15m', '10d'), ('1m', '5d'), ('1d', '1mo')] if is_ind_feed else [('1m', '5d'), ('5m', '5d'), ('15m', '5d'), ('1d', '1mo')]
+    for interval, rng in fetch_plan:
         try:
             url = f'https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval={interval}&range={rng}'
             req = urllib.request.Request(url, headers=headers)
@@ -559,7 +668,7 @@ def fetch_data(sym):
                     c = quote['close'][i]
                     if c is not None:
                         rows.append({
-                            'timestamp': datetime.fromtimestamp(timestamps[i]),
+                            'timestamp': datetime.fromtimestamp(timestamps[i], IST).replace(tzinfo=None),
                             'open': quote['open'][i] or c,
                             'high': quote['high'][i] or c,
                             'low': quote['low'][i] or c,
@@ -568,14 +677,14 @@ def fetch_data(sym):
                         })
                 df = pd.DataFrame(rows)
                 if not df.empty:
-                    return df
+                    return df.tail(260).reset_index(drop=True)
         except Exception:
             pass
 
     # 3. yfinance Fallback with lock
     with yf_lock:
         try:
-            df = yf.download(sym, period="5d", interval="1m", progress=False)
+            df = yf.download(sym, period="10d", interval="5m" if is_ind_feed else "1m", progress=False)
             if df.empty:
                 df = yf.download(sym, period="5d", interval="5m", progress=False)
             if isinstance(df.columns, pd.MultiIndex):
@@ -584,6 +693,10 @@ def fetch_data(sym):
             if 'Date' in df.columns: df.rename(columns={'Date': 'timestamp'}, inplace=True)
             if 'Datetime' in df.columns: df.rename(columns={'Datetime': 'timestamp'}, inplace=True)
             df.rename(columns={'Open': 'open', 'High': 'high', 'Low': 'low', 'Close': 'close', 'Volume': 'volume'}, inplace=True)
+            if 'timestamp' in df.columns:
+                ts_yf = pd.to_datetime(df['timestamp'])
+                if ts_yf.dt.tz is not None:
+                    df['timestamp'] = ts_yf.dt.tz_convert('Asia/Kolkata').dt.tz_localize(None)
             if 'close' in df.columns and not isinstance(df['close'], pd.DataFrame):
                 return df
         except Exception:
@@ -673,10 +786,8 @@ def get_htf_trend(df):
 def generate_signal(df, sym):
     now = get_ist_now()
     is_indian = sym.endswith(".NS") or sym.endswith(".BO") or sym in ["^NSEI", "^NSEBANK"]
-    # 🧠 SELF-LEARNING AI BRAIN
-    import json
-
-    ai_brain = db_helper.get_state('ai_brain', {"RSI_weight": 1.0, "MACD_weight": 1.0, "BOL_weight": 1.0, "ML_weight": 1.0, "learning_iterations": 0})
+    # 🧠 SELF-LEARNING AI BRAIN (cached 60s to avoid MongoDB spam inside 26-symbol scan)
+    ai_brain = _get_cached_state('ai_brain', {"RSI_weight": 1.0, "MACD_weight": 1.0, "BOL_weight": 1.0, "ML_weight": 1.0, "learning_iterations": 0}, ttl=60.0) or {}
 
     current_price = df.iloc[-1]['close']
     
@@ -704,9 +815,21 @@ def generate_signal(df, sym):
     true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     df['ATR'] = true_range.rolling(14, min_periods=3).mean()
     
-    # VWAP (Volume Weighted Average Price)
+    # VWAP: Session-Anchored Intraday VWAP for Indian Equities (resets daily at 9:15 AM)
     df['Typical_Price'] = (df['high'] + df['low'] + df['close']) / 3
-    df['VWAP'] = (df['Typical_Price'] * df['volume']).rolling(window=50, min_periods=5).sum() / (df['volume'].rolling(window=50, min_periods=5).sum() + 1e-9)
+    if is_indian and 'timestamp' in df.columns and len(df) > 0:
+        try:
+            ts_dates = pd.to_datetime(df['timestamp']).dt.date
+            tp_vol = df['Typical_Price'] * df['volume']
+            cum_tp_vol = tp_vol.groupby(ts_dates).cumsum()
+            cum_vol = df['volume'].groupby(ts_dates).cumsum()
+            sess_vwap = cum_tp_vol / (cum_vol + 1e-9)
+            roll_vwap = tp_vol.rolling(window=30, min_periods=3).sum() / (df['volume'].rolling(window=30, min_periods=3).sum() + 1e-9)
+            df['VWAP'] = np.where(cum_vol > 0, sess_vwap, roll_vwap)
+        except Exception:
+            df['VWAP'] = (df['Typical_Price'] * df['volume']).rolling(window=30, min_periods=5).sum() / (df['volume'].rolling(window=30, min_periods=5).sum() + 1e-9)
+    else:
+        df['VWAP'] = (df['Typical_Price'] * df['volume']).rolling(window=50, min_periods=5).sum() / (df['volume'].rolling(window=50, min_periods=5).sum() + 1e-9)
     
     # Volume Analysis
     avg_volume = df['volume'].rolling(window=20, min_periods=3).mean()
@@ -740,6 +863,17 @@ def generate_signal(df, sym):
     df['ADX'] = df['DX'].rolling(14).mean()
     df.fillna(0, inplace=True)
 
+    today_df = df
+    if is_indian and 'timestamp' in df.columns and len(df) > 0:
+        try:
+            ts_series = pd.to_datetime(df['timestamp'])
+            latest_d = ts_series.iloc[-1].date()
+            mask_today = (ts_series.dt.date == latest_d)
+            if mask_today.any():
+                today_df = df[mask_today]
+        except Exception:
+            today_df = df
+
     last = df.iloc[-1]
     prev = df.iloc[-2]
     
@@ -754,52 +888,36 @@ def generate_signal(df, sym):
     is_bullish_candle = last['close'] > last['open']
     
     # -------------------------------------------------------------
-    # ⚙️ LOAD DYNAMIC TRADING SETTINGS (Scalping vs Swing vs Safe)
+    # ⚙️ LOAD DYNAMIC TRADING SETTINGS (Scalping / Breakout / Safe)
     # -------------------------------------------------------------
-    bot_settings = {}
-    if os.path.exists('settings.json'):
-        try:
-            with open('settings.json', 'r') as f_s:
-                bot_settings = json.load(f_s)
-        except Exception:
-            pass
-
+    bot_settings = _get_bot_settings()
     risk_level = bot_settings.get('risk_level', 'Extreme (High Profit)')
     trading_style = bot_settings.get('trading_style', 'Scalping (Fast)')
 
-    is_scalper = ('Scalp' in trading_style) or ('Extreme' in risk_level)
+    is_scalper = any(k in trading_style for k in ('Scalp', 'Breakout', 'Momentum')) or any(k in risk_level for k in ('Extreme', 'Sniper'))
     is_conservative = ('Safe' in risk_level) or ('Conservative' in risk_level)
 
     # -------------------------------------------------------------
     # 🛑 0. COOLDOWN RE-ENTRY GUARD (Prevents Whipsaw Churn)
     # -------------------------------------------------------------
     global last_exit_times
-    effective_cooldown = 120 if is_scalper else COOLDOWN_SECONDS
-    if sym in last_exit_times and (time.time() - last_exit_times[sym]) < effective_cooldown and not is_whale_pump:
+    effective_cooldown = 1800 if is_indian else (120 if is_scalper else COOLDOWN_SECONDS)
+    if sym in last_exit_times and (time.time() - last_exit_times[sym]) < effective_cooldown and (is_indian or not is_whale_pump):
         rem_s = int(effective_cooldown - (time.time() - last_exit_times[sym]))
         return 'hold', f" 🧠 AI ఆలోచన (కూల్‌డౌన్): {sym} రీసెంట్ గా క్లోజ్ అయ్యింది. రిస్క్ ని అవాయిడ్ చేయడానికి {rem_s}s వేచి చూస్తున్నాను."
 
     # -------------------------------------------------------------
     # 🛑 1. CHOP & SIDEWAYS NO-TRADE FILTER (Prevents Fake Whipsaws)
     # -------------------------------------------------------------
-    chop_adx = 13 if is_scalper else 20
-    chop_bw = 0.008 if is_scalper else 0.012
+    chop_adx = 12 if is_scalper else 18
+    chop_bw = 0.006 if is_scalper else 0.011
     is_dead_chop = (last['ADX'] < chop_adx) and (last['Bandwidth'] < chop_bw) and not is_whale_pump
     if is_dead_chop:
         return 'hold', f" 🧠 AI ఆలోచన: 💤 [CHOP FILTER]: మార్కెట్ సైడ్‌వేస్ కన్సాలిడేషన్ లో ఉంది (ADX: {last['ADX']:.1f}). ఫాల్స్ బ్రేక్‌అవుట్స్ ని అవాయిడ్ చేయడానికి వెయిట్ చేస్తున్నాను."
 
-    # -------------------------------------------------------------
-    # 🛑 2. HIGHER TIMEFRAME (15m) FILTER (Adaptive Scalper vs Swing)
-    # -------------------------------------------------------------
+    # Note: Do NOT exit early on 15m HTF BEARISH here so morning dip-bounce, VWAP reclaim, ORB,
+    # and FII volume reversal setups can still be evaluated below (protected by Final Confluence Gate).
     extreme_capitulation = (last['RSI'] < 28) or (last['close'] <= last['Lower_Band']) or is_whale_pump
-    if is_scalper:
-        # In Scalping / Extreme mode: allow oversold bounce scalps & whale pumps even if 15m HTF is bearish
-        # Only block if HTF is bearish AND price is overbought / topped out (RSI > 55)
-        if htf_status == 'BEARISH' and last['RSI'] > 55 and not extreme_capitulation and not is_whale_pump:
-            return 'hold', f" 🧠 AI ఆలోచన (Scalper): 🛑 15-నిమిషాల ట్రెండ్ బేరిష్ గా ఉంది, RSI ({last['RSI']:.1f}) కూడా హై లో ఉంది. డిప్ కోసం వేచి చూస్తున్నాను."
-    else:
-        if htf_status == 'BEARISH' and not extreme_capitulation and not is_whale_pump:
-            return 'hold', f" 🧠 AI ఆలోచన (Sniper): 🛑 15-నిమిషాల ట్రెండ్ బేరిష్ (డౌన్‌ట్రెండ్) లో ఉంది ({htf_desc}). క్యాపిటల్ ని కాపాడుకోవడానికి ఎంట్రీ తీసుకోలేదు."
 
     # -------------------------------------------------------------
     # 🎯 3. INSTITUTIONAL 4-PILLAR CONFLUENCE SCORING ENGINE
@@ -829,6 +947,20 @@ def generate_signal(df, sym):
             thoughts.append(n_thought)
         elif n_status == 'BEARISH':
             sell_score += 0.5
+        # 📊 Relative Strength Alpha vs Nifty 50 (Institutional Leader Selection)
+        try:
+            if len(today_df) >= 3:
+                s_open = float(today_df['open'].iloc[0])
+                if s_open > 0:
+                    stock_day_ret = ((float(last['close']) - s_open) / s_open) * 100.0
+                    rs_alpha = stock_day_ret - float(nifty_regime_cache.get('day_ret', 0.0))
+                    if rs_alpha >= 0.25 and float(last['close']) >= float(last['EMA_21']):
+                        trend_pts += 1.2
+                        thoughts.append(f"💪 [Relative Strength Leader]: నిఫ్టీ కంటే {rs_alpha:+.2f}% స్ట్రాంగ్ గా అవుట్‌పెర్ఫార్మ్ చేస్తోంది.")
+                    elif rs_alpha <= -0.45:
+                        sell_score += 0.8
+        except Exception:
+            pass
 
     if htf_status == 'BULLISH':
         trend_pts += 2.0
@@ -892,7 +1024,7 @@ def generate_signal(df, sym):
     # --- PILLAR 3: VOLUME & WHALE CONFIRMATION ---
     is_fii_volume_surge = False
     vol_ratio = 1.0
-    if len(df) >= 20:
+    if len(df) >= 20 and (not is_indian or len(today_df) >= 3):
         vol_sma_20 = df['volume'].iloc[-21:-1].mean()
         if vol_sma_20 > 0:
             vol_ratio = last['volume'] / vol_sma_20
@@ -928,29 +1060,28 @@ def generate_signal(df, sym):
         sell_score += 2.0
         thoughts.append("రెసిస్టెన్స్ ఏరియా దగ్గరికి చేరింది.")
 
-    # ⏰ PRO TECHNIQUE 0: 9:15-9:30 AM Opening Range Slingshot (ORB)
+    # ⏰ PRO TECHNIQUE 0: 9:25-9:40 AM Opening Range Slingshot (ORB)
     is_orb_breakout = False
     if is_indian:
         curr_t = now.time()
-        t_915 = datetime.strptime("09:15", "%H:%M").time()
-        t_930 = datetime.strptime("09:30", "%H:%M").time()
-        if t_915 <= curr_t <= t_930 and len(df) >= 3:
-            try:
-                today_mask = (df['timestamp'].dt.date == now.date()) if ('timestamp' in df.columns and hasattr(df['timestamp'].iloc[0], 'date')) else None
-                today_c = df[today_mask] if today_mask is not None and today_mask.any() else df.tail(15)
-                open_high = today_c['high'].max()
-            except Exception:
-                open_high = df['high'].tail(15).max()
-            if (last['close'] >= open_high * 0.999) and is_bullish_candle and (volume_strong or is_fii_volume_surge):
+        t_925 = datetime.strptime("09:25", "%H:%M").time()
+        t_940 = datetime.strptime("09:40", "%H:%M").time()
+        if t_925 <= curr_t <= t_940 and len(today_df) >= 3:
+            open_high = float(today_df['high'].iloc[:-1].max())
+            today_open_p = float(today_df['open'].iloc[0])
+            if (last['close'] >= open_high * 1.001) and (last['close'] > today_open_p * 1.004) and (50 <= last['RSI'] <= 66) and is_bullish_candle and (htf_status != 'BEARISH') and (not pd.isna(last['VWAP']) and last['close'] > last['VWAP']) and (vol_ratio >= 1.5 or is_fii_volume_surge):
                 is_orb_breakout = True
                 pred_pts += 2.5
-                thoughts.append("⏰ [ORB స్లింగ్‌షాట్]: 9:15 AM ఓపెనింగ్ రేంజ్ బ్రేక్‌అవుట్ కన్ఫర్మ్ అయ్యింది! మార్నింగ్ ర్యాలీ!")
+                thoughts.append("⏰ [ORB స్లింగ్‌షాట్]: ఓపెనింగ్ రేంజ్ బ్రేక్‌అవుట్ కన్ఫర్మ్ అయ్యింది! మార్నింగ్ ర్యాలీ!")
 
     # 💎 PRO TECHNIQUE 1: Smart Money Order Block & Liquidity Sweep (SMC)
     strat_dict = ai_brain.get('strategies', {})
     ob_w = strat_dict.get('order_block_bounce', {}).get('weight', 1.45)
-    recent_lows = df['low'].iloc[-20:-2].min() if len(df) >= 25 else df['low'].min()
-    is_liquidity_sweep = (prev['low'] <= recent_lows) and (last['close'] > prev['high']) and volume_strong
+    smc_src = today_df if is_indian else df
+    is_liquidity_sweep = False
+    if len(smc_src) >= (5 if is_indian else 5):
+        recent_lows = smc_src['low'].iloc[-min(20, len(smc_src)):-2].min() if len(smc_src) >= 10 else smc_src['low'].iloc[:-2].min()
+        is_liquidity_sweep = (prev['low'] <= recent_lows) and (last['close'] > prev['high']) and volume_strong
     if is_liquidity_sweep:
         pred_pts += 2.5 * ob_w
         thoughts.append("💎 [SMC Order Block]: లిక్విడిటీ స్వీప్ జరిగింది! స్మార్ట్ మనీ వేల్స్ బాటమ్ లో కొంటున్నారు.")
@@ -958,11 +1089,13 @@ def generate_signal(df, sym):
     # ⚡ PRO TECHNIQUE 2: Fair Value Gap (FVG) / Price Imbalance Fill
     fvg_w = strat_dict.get('fvg_imbalance_fill', {}).get('weight', 1.40)
     is_fvg_fill = False
-    if len(df) >= 5:
-        c1_high = df['high'].iloc[-3]
-        c3_low = df['low'].iloc[-1]
+    fvg_src = today_df if is_indian else df
+    if len(fvg_src) >= (5 if is_indian else 5):
+        c1_high = fvg_src['high'].iloc[-3]
+        c3_low = fvg_src['low'].iloc[-1]
         atr_val = last['ATR'] if 'ATR' in last and last['ATR'] > 0 else (current_price * 0.002)
-        if c3_low > c1_high and (c3_low - c1_high) >= (atr_val * 0.3):
+        fvg_ind_ok = (not is_indian) or (volume_strong and (htf_status != 'BEARISH') and (45 <= last['RSI'] <= 65) and (not pd.isna(last['VWAP']) and last['close'] > last['VWAP']))
+        if c3_low > c1_high and (c3_low - c1_high) >= (atr_val * 0.35) and fvg_ind_ok:
             is_fvg_fill = True
     if is_fvg_fill:
         pred_pts += 2.0 * fvg_w
@@ -973,9 +1106,9 @@ def generate_signal(df, sym):
     is_dip_bounce = False
     is_overnight_top_pick = False
 
-    # Check if this asset is ranked in Overnight Research Top Picks
+    # Check if this asset is ranked in Overnight Research / Battle Plan Top Picks (cached 300s)
     try:
-        on_state = db_helper.get_state('overnight_research', {})
+        on_state = _get_cached_state('overnight_research', {}, ttl=300.0) or {}
         top_picks_list = on_state.get('top_3_picks', [])
         clean_s = sym.replace('.NS', '').replace('.BO', '').replace('-USD', '')
         for p_item in top_picks_list:
@@ -985,34 +1118,35 @@ def generate_signal(df, sym):
     except Exception:
         pass
 
-    if len(df) >= 12:
-        recent_win = df.tail(min(30, len(df)))
-        session_low = recent_win['low'].min()
-        session_min_rsi = recent_win['RSI'].min() if 'RSI' in recent_win else 50.0
+    # For Indian equities, use TODAY's session candles (>=9 bars / 10:00 AM+) with real intraday VWAP reclaim
+    dip_df = today_df if is_indian else df
+    if len(dip_df) >= (9 if is_indian else 12):
+        recent_win = dip_df.tail(min(8, len(dip_df)))
+        session_low = float(dip_df['low'].min())
+        recent_low = float(recent_win['low'].min())
+        recent_min_rsi = float(recent_win['RSI'].min()) if 'RSI' in recent_win else 50.0
+        prior_high = float(dip_df['high'].iloc[:-1].max()) if len(dip_df) >= 2 else float(last['high'])
 
-        # Did it have a clear dip/capitulation earlier?
-        had_prior_dip = (session_min_rsi <= 48.0) or (recent_win['low'].iloc[0] > session_low * 1.006)
-        
-        # Bullish Reversal Confirmation:
-        # 1. Price is reclaiming back above EMA 9 or EMA 21 or VWAP
-        reclaiming_fast_ema = (last['close'] >= last['EMA_9'] * 0.998) or (last['close'] >= last['VWAP'] * 0.998)
-        # 2. Candle is green and closing above previous close (Momentum upward)
+        # Did it have a real recent dip/pullback in the last ~40 mins without already being overextended?
+        had_prior_dip = (recent_min_rsi <= 46.0) or (prior_high >= recent_low * 1.007 and last['close'] <= recent_low * 1.012)
+        not_overextended = (last['close'] <= recent_low * 1.011) and (last['RSI'] <= 56.0)
+
+        # Bullish Reversal Confirmation: require session VWAP reclaim for NSE equities
+        reclaiming_fast_ema = (not pd.isna(last['VWAP']) and last['close'] >= last['VWAP'] * 0.999) if is_indian else ((last['close'] >= last['EMA_9'] * 0.998) or (last['close'] >= last['VWAP'] * 0.998))
         bullish_reversal_candle = (last['close'] > last['open']) and (last['close'] > prev['close'])
-        # 3. Higher low formed: current price has stepped up from bottom
-        higher_low_stepped = (last['low'] >= session_low * 1.001) and (last['close'] > session_low * 1.004)
-        # 4. Volume confirms buying absorption
+        higher_low_stepped = (last['low'] >= session_low * 1.0005) and (last['close'] > recent_low * 1.002)
         avg_vol_val = float(avg_volume.iloc[-1]) if (not pd.isna(avg_volume.iloc[-1]) and avg_volume.iloc[-1] > 0) else 1.0
-        volume_ok = (last['volume'] >= avg_vol_val * 0.75) or is_fii_volume_surge
+        volume_ok = (last['volume'] >= avg_vol_val * 0.90) or is_fii_volume_surge
 
-        # Time Window for Intraday Equities: 09:20 AM to 02:20 PM (flexible dip-reversal hours)
+        # Time Window for Intraday Equities: 10:00 AM to 02:20 PM (avoids yesterday RSI & 09:30 shakeouts)
         time_ok = True
         if is_indian:
             curr_t = now.time()
-            t_start = datetime.strptime("09:20", "%H:%M").time()
+            t_start = datetime.strptime("10:00", "%H:%M").time()
             t_end = datetime.strptime("14:20", "%H:%M").time()
             time_ok = (t_start <= curr_t <= t_end)
 
-        if had_prior_dip and reclaiming_fast_ema and bullish_reversal_candle and higher_low_stepped and volume_ok and time_ok:
+        if had_prior_dip and not_overextended and reclaiming_fast_ema and bullish_reversal_candle and higher_low_stepped and volume_ok and time_ok:
             is_dip_bounce = True
 
     if is_dip_bounce:
@@ -1024,37 +1158,40 @@ def generate_signal(df, sym):
         thoughts.append("🚀 [Morning Dip-Bounce]: మార్నింగ్ డిప్ పతనం ముగిసింది! బయర్స్ బాటమ్ దగ్గర EMA 9 & VWAP ని రీక్లెయిమ్ చేశారు. పవర్ ఫుల్ బాటమ్ రివర్సల్ బౌన్స్!")
         if is_overnight_top_pick:
             pred_pts += 2.0
-            thoughts.append(f"🌙 [Overnight Golden Pick]: రాత్రి AI రీసెర్చ్ టాప్ పిక్ ({clean_s})! డిప్ తర్వాత +2.50% టార్గెట్ రాలీకి హై-కన్విక్షన్ ఎంట్రీ!")
+            thoughts.append(f"🌙 [Overnight Golden Pick]: రాత్రి AI రీసెర్చ్ టాప్ పిక్ ({clean_s})! డిప్ తర్వాత +1.5% టార్గెట్ రాలీకి హై-కన్విక్షన్ ఎంట్రీ!")
 
     # ⚡ PRO TECHNIQUE 4: Fast Morning Bullish Momentum Breakout (మార్కెట్ బాగున్నప్పుడు డైరెక్ట్ ఎంట్రీ)
-    # When market/stock is in a strong uptrend, don't wait for a deep dip that never comes!
     breakout_w = strat_dict.get('morning_momentum_breakout', {}).get('weight', 1.65)
     is_momentum_breakout = False
-    if len(df) >= 12:
-        # Check conditions for strong upward breakout momentum:
-        # 1. Price is strictly above VWAP (institutional buyers controlling)
-        above_vwap = (not pd.isna(last['VWAP'])) and (last['close'] >= last['VWAP'] * 0.999)
-        # 2. Golden EMA alignment: 9 EMA > 21 EMA
-        ema_aligned = (last['EMA_9'] >= last['EMA_21'] * 0.999) and (last['close'] >= last['EMA_9'] * 0.997)
-        # 3. Healthy RSI momentum: between 45 and 76 (strong buying, not exhausted yet)
-        rsi_healthy = (45 <= last['RSI'] <= 76) and (last['RSI'] >= prev['RSI'] * 0.98)
+    if (len(today_df) >= 6 if is_indian else len(df) >= 12):
+        # 1. Price is above Today's Session VWAP (institutional buyers controlling)
+        above_vwap = (not pd.isna(last['VWAP'])) and (last['close'] >= last['VWAP'] * 1.0005)
+        # 2. Golden EMA alignment + green above today's open for equities (prevents gap-up fade traps)
+        ema_aligned = (last['EMA_9'] >= last['EMA_21'] * 0.999) and (last['close'] >= last['EMA_9'] * 0.998)
+        green_today_ok = True
+        if is_indian and len(today_df) >= 1:
+            today_open_p = float(today_df['open'].iloc[0])
+            green_today_ok = (last['close'] >= today_open_p * 1.002)
+        # 3. Healthy RSI momentum: between 48 and 69 (avoid exhausted tops) + active ADX/trend
+        rsi_healthy = (48 <= last['RSI'] <= 69) and (last['RSI'] >= prev['RSI'] * 0.98)
         # 4. Green candle with active volume
         avg_vol_val = float(avg_volume.iloc[-1]) if (not pd.isna(avg_volume.iloc[-1]) and avg_volume.iloc[-1] > 0) else 1.0
-        vol_active = (last['volume'] >= avg_vol_val * 0.75) or is_fii_volume_surge
-        is_green_reversal = (last['close'] >= last['open']) or (last['close'] >= prev['close'])
-        # 5. Near 10-candle high
-        recent_10_high = df['high'].iloc[-12:-1].max() if len(df) >= 12 else last['close']
-        near_breakout = (last['close'] >= recent_10_high * 0.997)
+        vol_active = (last['volume'] >= avg_vol_val * 0.90) or is_fii_volume_surge
+        is_green_reversal = (last['close'] >= last['open']) and (last['close'] >= prev['close'] * 0.999)
+        # 5. Near intraday / recent breakout high
+        brk_src = today_df if (is_indian and len(today_df) >= 6) else df
+        recent_10_high = brk_src['high'].iloc[-12:-1].max() if len(brk_src) >= 6 else last['close']
+        near_breakout = (last['close'] >= recent_10_high * 0.998)
         
-        # Active throughout trading hours until 2:20 PM
+        # Active throughout trading hours 09:40 AM until 2:20 PM
         time_breakout_ok = True
         if is_indian:
             curr_t = now.time()
-            t_open_allow = datetime.strptime("09:20", "%H:%M").time()
+            t_open_allow = datetime.strptime("09:40", "%H:%M").time()
             t_close_allow = datetime.strptime("14:20", "%H:%M").time()
             time_breakout_ok = (t_open_allow <= curr_t <= t_close_allow)
 
-        if above_vwap and ema_aligned and rsi_healthy and vol_active and is_green_reversal and near_breakout and time_breakout_ok:
+        if above_vwap and ema_aligned and green_today_ok and rsi_healthy and vol_active and is_green_reversal and near_breakout and time_breakout_ok:
             is_momentum_breakout = True
 
     if is_momentum_breakout:
@@ -1111,10 +1248,32 @@ def generate_signal(df, sym):
         elif fractal_ret <= -0.60:
             sell_score += 0.8
 
-        ml_sig = ml_brain.get_ml_signal(sym)
-        if ml_sig == 1:
+        ml_prob = ml_brain.get_ml_probability(sym) if hasattr(ml_brain, 'get_ml_probability') else (0.55 if ml_brain.get_ml_signal(sym) == 1 else 0.45)
+        smc_1h = ml_brain.get_smc_analysis(sym) if hasattr(ml_brain, 'get_smc_analysis') else {}
+        smc_bias = smc_1h.get('bias', 'NEUTRAL')
+        if ml_prob >= 0.55 or smc_bias == 'BULLISH':
             pred_pts += 1.0 * ml_w
-            thoughts.append("🤖 [AI SMC+ML Tree]: 1H టైమ్‌ఫ్రేమ్ బుల్లిష్ కన్ఫర్మేషన్.")
+            thoughts.append(f"🤖 [AI 1H SMC+ML]: 1H కన్ఫర్మేషన్ (Prob: {ml_prob*100:.0f}% | SMC: {smc_bias}).")
+        elif ml_prob <= 0.40 and smc_bias == 'BEARISH':
+            sell_score += 0.8
+
+        # 🧠 Self-Learned Win-Rate Memory & Live TradingView 26-Indicator Consensus
+        clean_sym_key = sym.replace('.NS', '').replace('.BO', '').replace('-USD', '')
+        wr_mem = _get_cached_state('ai_winrate_memory', {}, ttl=300.0) or {}
+        sym_boost = wr_mem.get('symbol_boosts', {}).get(clean_sym_key, 0)
+        if sym_boost >= 8:
+            pred_pts += 0.8
+            thoughts.append(f"🏆 [Win-Rate Memory]: గత చరిత్రలో {clean_sym_key} హై విన్-రేట్ స్టాక్ (+{sym_boost}pts).")
+        elif sym_boost <= -10:
+            sell_score += 0.8
+
+        live_tv = _get_cached_state('live_tv_consensus', {}, ttl=300.0) or {}
+        tv_info = live_tv.get(clean_sym_key, {})
+        if tv_info.get('boost', 0) >= 15:
+            pred_pts += 1.0
+            thoughts.append(f"🌐 [TradingView 26-Ind]: {tv_info.get('signal', 'STRONG_BUY')}.")
+        elif tv_info.get('boost', 0) <= -20:
+            sell_score += 1.0
     except Exception:
         pass
 
@@ -1201,12 +1360,14 @@ def generate_signal(df, sym):
 
     # BUY REQUIREMENT:
     if is_indian:
-        buy_triggered = (
-            (confluence_pillars >= min_pillars and buy_score >= req_buy_score and sell_score <= max_sell_score and htf_ok) or
-            (is_momentum_breakout and sell_score <= 3.5) or
-            (is_dip_bounce and sell_score <= 3.5) or
-            (is_orb_breakout and sell_score <= 3.5)
-        )
+        early_session_ok = (len(today_df) >= 4) or is_orb_breakout
+        bear_nifty_ok = (n_status != 'BEARISH') or (volume_strong and confluence_pillars >= 3 and last['close'] > last['VWAP'] * 1.001)
+        has_proven_setup = is_momentum_breakout or is_dip_bounce or is_orb_breakout or is_liquidity_sweep
+        strong_trend_setup = (chosen_strategy == "trend_pullback_ema") and (confluence_pillars >= 3) and (buy_score >= 6.5) and (sell_score <= 2.5) and (last['RSI'] <= 68.0) and volume_strong
+        high_conviction_confluence = (confluence_pillars >= 3) and (buy_score >= 7.5) and (sell_score <= 2.0) and (htf_status == 'BULLISH') and volume_strong and (last['RSI'] <= 66.0)
+        buy_triggered = early_session_ok and bear_nifty_ok and (
+            has_proven_setup or strong_trend_setup or high_conviction_confluence
+        ) and (sell_score <= 3.5)
     else:
         buy_triggered = (
             (confluence_pillars >= min_pillars and buy_score >= req_buy_score and sell_score <= max_sell_score and htf_ok) or
@@ -1515,6 +1676,19 @@ def process_symbol(sym):
                 "is_indian": is_indian
             }
     else:
+        live_ltp_injected = None
+        if is_indian and HAS_ANGEL and not is_market_closed:
+            try:
+                live_ltp_injected = angel_helper.angel_engine.get_live_ltp(sym, cache_only=True)
+                if live_ltp_injected and live_ltp_injected > 0:
+                    df = df.copy()
+                    idx_last = df.index[-1]
+                    df.at[idx_last, 'close'] = float(live_ltp_injected)
+                    df.at[idx_last, 'high'] = max(float(df.at[idx_last, 'high']), float(live_ltp_injected))
+                    df.at[idx_last, 'low'] = min(float(df.at[idx_last, 'low']), float(live_ltp_injected))
+            except Exception:
+                pass
+
         sig_res = generate_signal(df, sym)
         if isinstance(sig_res, (list, tuple)) and len(sig_res) >= 3:
             signal, thought, strat_used = sig_res[0], sig_res[1], sig_res[2]
@@ -1522,13 +1696,13 @@ def process_symbol(sym):
             signal, thought = sig_res[0], sig_res[1]
             strat_used = 'rsi_vwap_confluence'
 
-        current_price = df.iloc[-1]['close']
-        # ⚡ Real-Time Official NSE Price Feed (batch-cached 0-second LTP from Angel One Gateway)
-        if is_indian and HAS_ANGEL:
+        current_price = float(df.iloc[-1]['close'])
+        # Fallback fresh LTP check right before execution if batch cache missed
+        if is_indian and HAS_ANGEL and not is_market_closed and not live_ltp_injected and (pos is not None or signal == 'buy'):
             try:
-                real_ltp = angel_helper.angel_engine.get_live_ltp(sym, cache_only=(pos is None and signal != 'buy'))
+                real_ltp = angel_helper.angel_engine.get_live_ltp(sym, cache_only=False)
                 if real_ltp and real_ltp > 0:
-                    current_price = real_ltp
+                    current_price = float(real_ltp)
             except Exception:
                 pass
         last = df.iloc[-1]
@@ -1544,46 +1718,36 @@ def process_symbol(sym):
             pass
         thoughts = [thought] if thought else []
     
-    # Capital Sizing Engine & Trading Style (High Profit vs Dynamic vs Micro Safe)
-    cap_mode = "High Profit"
-    trading_style = "Scalping (Fast)"
-    risk_level = "Extreme (High Profit)"
-    if os.path.exists('settings.json'):
-        try:
-            with open('settings.json', 'r') as f_s:
-                s_data = json.load(f_s)
-                cap_mode = s_data.get('capital_mode', 'High Profit')
-                trading_style = s_data.get('trading_style', 'Scalping (Fast)')
-                risk_level = s_data.get('risk_level', 'Extreme (High Profit)')
-        except: pass
+    # Capital Sizing Engine & Trading Style (cached 30s/60s)
+    s_data = _get_bot_settings()
+    cap_mode = s_data.get('capital_mode', 'High Profit')
+    trading_style = s_data.get('trading_style', 'Scalping (Fast)')
+    risk_level = s_data.get('risk_level', 'Extreme (High Profit)')
+    is_scalp_style = any(k in trading_style for k in ('Scalp', 'Breakout', 'Momentum')) or any(k in risk_level for k in ('Extreme', 'Sniper'))
     
-    is_scalp_style = ("Scalp" in trading_style) or ("Extreme" in risk_level)
-    
-    brain_conf = 1.0
-    if os.path.exists('ai_brain.json'):
-        try:
-            with open('ai_brain.json', 'r') as f_b:
-                brain_conf = json.load(f_b).get('small_capital_compounding', {}).get('confidence_multiplier', 1.0)
-        except: pass
+    brain_data = _get_cached_state('ai_brain', {}, ttl=60.0) or {}
+    brain_conf = brain_data.get('small_capital_compounding', {}).get('confidence_multiplier', 1.0)
         
-    # Indian Stocks (Zerodha Paper vs Angel One Live) sizing
+    # Indian Stocks (Virtual Practice vs Angel One Live) sizing
     if is_indian:
         portfolio_cap = 50000.0
         cap_plan = get_capital_profit_target_plan(portfolio_cap, is_indian=True)
-        trade_budget = cap_plan['trade_budget'] # ₹22,500 (45% of capital)
+        trade_budget = cap_plan['trade_budget'] # ₹25,000 target slice on ₹10k capital (5x MIS = ₹5k margin)
         
         if live_mode and HAS_ANGEL:
             mode_str = "🇮🇳💰 ANGEL ONE LIVE (5x MIS Scalper)"
             angel_cash = angel_helper.angel_engine.get_available_cash()
             if angel_cash <= 0:
                 angel_cash = 300.0
+            # Scale budget dynamically to available Angel One buying power so small live accounts can also execute
+            trade_budget = min(trade_budget, round(angel_cash * 5.0 * 0.85, 2))
         else:
             mode_str = "🇮🇳🎮 ANGEL ONE VIRTUAL (₹ Practice)" if get_current_trading_mode() == "ANGEL_VIRTUAL" else "🇮🇳 ZERODHA VIRTUAL"
             
         if current_price > 0 and trade_budget >= current_price:
             slice_qty = float(max(1, int(trade_budget // current_price)))
         else:
-            slice_qty = 1.0
+            slice_qty = 0.0 if (live_mode and HAS_ANGEL) else 1.0
         slice_cost_inr = round(slice_qty * current_price, 2)
         slice_cost_usd = round(slice_cost_inr / 84.5, 2)
     else:
@@ -1627,83 +1791,82 @@ def process_symbol(sym):
         net_profit = gross_profit - trade_charges
 
         # 🏛️ INSTITUTIONAL FEE-AWARE AUTONOMOUS EXIT ENGINE:
-        # Accounts for broker fees, STT, GST, exchange charges and guarantees net cash:
         curr_t = now.time()
         t_afternoon = datetime.strptime("13:00", "%H:%M").time()
         t_final_hour = datetime.strptime("14:30", "%H:%M").time()
         t_eod_cutoff = datetime.strptime("15:08", "%H:%M").time()
 
         # ⏰ 1. 3:08 PM HARD INTRADAY CLOSE SHIELD:
-        # At 3:08 PM (or post-market/closed), cleanly exit all intraday positions before Angel One RMS 3:15 PM auto-square-off penalty (₹59/trade)
-        # and prevent carrying intraday positions overnight!
         is_eod_exit = False
         if is_indian and (curr_t >= t_eod_cutoff or is_market_closed):
             is_eod_exit = True
             thoughts.append("⏰ [INTRADAY EOD SHIELD]: 3:15 PM RMS ఆటో-స్క్వేర్ ఆఫ్ పెనాల్టీలు పడకుండా, రాత్రికి స్టాక్స్ ఇరుక్కుపోకుండా బాట్ స్వయంగా క్లీన్ గా ఎగ్జిట్ చేసింది.")
 
         # 🧠 CAPITAL-DRIVEN QUANTITATIVE PROFIT BRAIN:
-        # Dynamically scales rupee profit targets directly from capital size:
+        pos_cost = float(pos.get('total_cost', buy_val) or buy_val)
         cap_plan = get_capital_profit_target_plan(portfolio_cap, is_indian=is_indian)
-        desired_net_cash = cap_plan['target_net_cash']  # e.g. ₹225 net cash on ₹50k capital
-        min_net_floor = cap_plan['min_net_floor']        # e.g. ₹125 net cash minimum floor
+        desired_net_cash = cap_plan['target_net_cash']
+        min_net_floor = cap_plan['min_net_floor']
+        # Scale minimum cash floor down proportionally if trading with a smaller live wallet (< ₹20k position)
+        small_acct_scale = min(1.0, max(0.10, pos_cost / 25000.0))
 
         if is_indian:
             if curr_t >= t_final_hour:
-                target_gain_pct = 0.35
-                min_gain_for_exit = 0.30
-                target_cash = max(35.0, round(min_net_floor * 0.4, 2))
+                target_gain_pct = 0.45
+                min_gain_for_exit = 0.35
+                target_cash = max(20.0, round(min_net_floor * 0.4 * small_acct_scale, 2))
             elif curr_t >= t_afternoon:
-                target_gain_pct = 0.65
+                target_gain_pct = 0.75
                 min_gain_for_exit = 0.55
-                target_cash = max(75.0, round(desired_net_cash * 0.65, 2))
+                target_cash = max(35.0, round(desired_net_cash * 0.55 * small_acct_scale, 2))
             else:
-                target_gain_pct = 1.35
-                min_gain_for_exit = 1.10
-                target_cash = desired_net_cash  # Full target cash (₹200 - ₹300)
+                bp_state = _get_cached_state('morning_battle_plan', {}, ttl=300.0) or {}
+                bp_target = float(bp_state.get('dynamic_target_pct', 1.35) or 1.35)
+                target_gain_pct = min(1.50, max(1.15, bp_target if bp_state.get('bias_code') == 'STRONG_BULLISH' else 1.25))
+                min_gain_for_exit = 0.85
+                target_cash = max(20.0, round(130.0 * small_acct_scale, 2))
         else:
             target_gain_pct = 1.45 if is_scalp_style else 3.0
             min_gain_for_exit = 0.90
             target_cash = cap_plan['target_net_cash']
 
         # 🛑 STRICT ASYMMETRIC RISK-TO-REWARD ENGINE + TRAILING MAXIMIZER:
-        # 0. Manual Dashboard / Panic Exit Command
         is_manual_exit = False
         cur_cmd = _active_remote_cmd
         if cur_cmd == "PANIC_SELL_ALL" or cur_cmd == f"SELL_SYMBOL {sym}":
             is_manual_exit = True
             thoughts.append(f"🚨 [మాన్యువల్ ఎగ్జిట్]: డ్యాష్‌బోర్డ్ ఆదేశం ప్రకారం {sym} వెంటనే క్లోజ్ చేస్తున్నాను.")
 
-        # 1. Tight Stop Loss: Cut loss strictly at -0.75% to protect capital
+        # 1. Tight Stop Loss: Cut loss cleanly at -0.60% morning / -0.50% afternoon to protect capital
         is_stoploss_exit = False
-        if is_indian and profit_pct <= -0.75:
+        sl_limit = -0.50 if curr_t >= t_afternoon else -0.60
+        if is_indian and profit_pct <= sl_limit:
             is_stoploss_exit = True
-            thoughts.append(f"🛑 [స్ట్రిక్ట్ స్టాప్‌లాస్]: {sym} -0.75% వద్ద క్యాపిటల్ రక్షణ కోసం చిన్న నష్టంతో వెంటనే కట్ చేశాను.")
+            thoughts.append(f"🛑 [స్ట్రిక్ట్ స్టాప్‌లాస్]: {sym} {sl_limit:.2f}% వద్ద క్యాపిటల్ రక్షణ కోసం చిన్న నష్టంతో వెంటనే కట్ చేశాను.")
 
         # 🔒 2. Zero-Loss Breakeven Lock:
-        # Once price gained +0.60%, stop-loss is automatically moved to Breakeven (+0.18% to cover all broker fees)
+        # Once price gained +0.50%, stop-loss moves to Breakeven (+0.18% covering broker fees)
         is_breakeven_exit = False
-        if is_indian and peak_gain_pct >= 0.60 and profit_pct <= 0.18 and net_profit >= 15.0:
+        if is_indian and peak_gain_pct >= 0.50 and profit_pct <= 0.18 and net_profit >= 15.0:
             is_breakeven_exit = True
-            thoughts.append(f"🔒 [జీరో-లాస్ బ్రేక్‌ఈవెన్ లాక్]: {sym} +0.60% గెయిన్ తర్వాత రివర్స్ అయ్యింది. ఫీజులు కవర్ చేసి జీరో లాస్ తో ఎగ్జిట్ అయ్యాను.")
+            thoughts.append(f"🔒 [జీరో-లాస్ బ్రేక్‌ఈవెన్ లాక్]: {sym} +0.50% గెయిన్ తర్వాత రివర్స్ అయ్యింది. ఫీజులు కవర్ చేసి జీరో లాస్ తో ఎగ్జిట్ అయ్యాను.")
 
         # 🎯 3. Adaptive Take-Profit + Morning Trailing Maximizer:
         if is_indian:
-            min_net_cash = target_cash if curr_t >= t_afternoon else 180.0
+            min_net_cash = target_cash
             if curr_t >= t_afternoon:
-                # Afternoon & final hour: lock clean profits quickly (0.65% / 0.35%) instead of risking 3:08 PM EOD forced close
                 is_target_exit = (profit_pct >= target_gain_pct and net_profit >= min_net_cash)
-                is_trailing_exit = (peak_gain_pct >= target_gain_pct and current_price <= (peak_p * 0.9975) and net_profit >= min_net_cash)
+                is_trailing_exit = (peak_gain_pct >= 0.60 and current_price <= (peak_p * 0.9975) and profit_pct >= 0.35 and net_profit >= min_net_cash)
             else:
-                # Morning sniper session: Trail past +1.25% to ride big +2.0%–2.5% runners, or lock immediately if ₹1,000 daily goal is hit!
                 hits_daily_goal = False
-                if profit_pct >= 1.25 and net_profit >= min_net_cash:
+                if profit_pct >= 1.00 and net_profit >= min_net_cash:
                     try:
                         today_booked_now, _ = get_today_trade_stats(is_indian=True)
                         hits_daily_goal = ((today_booked_now + net_profit) >= 1000.0)
                     except Exception:
                         hits_daily_goal = False
-                is_target_exit = ((profit_pct >= 2.50 or hits_daily_goal) and net_profit >= min_net_cash)
-                is_trailing_exit = (peak_gain_pct >= 1.25 and current_price <= (peak_p * 0.9980) and profit_pct >= 1.05 and net_profit >= min_net_cash)
+                is_target_exit = ((profit_pct >= target_gain_pct or hits_daily_goal) and net_profit >= min_net_cash)
+                is_trailing_exit = (peak_gain_pct >= 0.80 and current_price <= (peak_p * 0.9975) and profit_pct >= 0.50 and net_profit >= min_net_cash)
                 if is_trailing_exit:
                     thoughts.append(f"📈 [ట్రెయిలింగ్ ప్రాఫిట్ లాక్]: గరిష్టంగా +{peak_gain_pct:.2f}% వరకు రైడ్ చేసి లాభం లాక్ చేశాను.")
                 elif hits_daily_goal:
@@ -1713,7 +1876,7 @@ def process_symbol(sym):
             is_target_exit = (profit_pct >= target_gain_pct and net_profit >= min_net_cash)
             is_trailing_exit = (peak_gain_pct >= target_gain_pct and current_price <= (peak_p * 0.9965) and net_profit >= min_net_cash)
 
-        is_reversal_exit = (profit_pct >= 0.85 and signal == 'sell' and net_profit >= (150.0 if is_indian else min_net_cash))
+        is_reversal_exit = (profit_pct >= 0.85 and signal == 'sell' and net_profit >= (min_net_cash if is_indian else min_net_cash))
         
         if is_manual_exit or is_trailing_exit or is_target_exit or is_reversal_exit or is_breakeven_exit or is_eod_exit or is_stoploss_exit:
             profit = gross_profit
@@ -1877,8 +2040,8 @@ def process_symbol(sym):
             curr_t = now.time()
             t_market_open = datetime.strptime("09:15", "%H:%M").time()
             t_first_candle = datetime.strptime("09:20", "%H:%M").time()
-            t_base_cutoff = datetime.strptime("11:15", "%H:%M").time()
-            t_hard_cutoff = datetime.strptime("11:45", "%H:%M").time()
+            t_base_cutoff = datetime.strptime("13:30", "%H:%M").time()
+            t_hard_cutoff = datetime.strptime("14:20", "%H:%M").time()
 
             # 1. ⏰ 09:15 - 09:20 AM Opening Noise Buffer:
             if t_market_open <= curr_t < t_first_candle:
@@ -1921,22 +2084,22 @@ def process_symbol(sym):
                     "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
                 }
 
-            # 3. ⏰ 11:45 AM GOLDEN SNIPER WINDOW CUTOFF:
+            # 3. ⏰ 02:20 PM HARD AFTERNOON CUTOFF:
             if curr_t > t_hard_cutoff:
                 return {
                     "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
-                    "signal": "HOLD", "thought": "⏰ [GOLDEN SNIPER WINDOW CLOSED]: 11:45 AM దాటింది. మార్నింగ్ ఇన్స్టిట్యూషనల్ బ్రేకవుట్స్ ముగిశాయి. మధ్యాహ్నం ఫేక్-మూవ్స్ లో పడకుండా కొత్త ఎంట్రీస్ ఆపేశాను.",
+                    "signal": "HOLD", "thought": "⏰ [AFTERNOON CUTOFF]: 02:20 PM దాటింది. 3:08 PM EOD లోపు టార్గెట్ హిట్ అవ్వడానికి సమయం ఉండదు కాబట్టి కొత్త ఎంట్రీస్ ఆపేశాను.",
                     "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
                     "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
                     "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
                     "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
                 }
 
-            # 4. 🔒 MANDATORY INSTITUTIONAL VWAP GATE:
-            if not pd.isna(last['VWAP']) and last['close'] < (last['VWAP'] * 0.999):
+            # 4. 🔒 MANDATORY INSTITUTIONAL SESSION VWAP GATE (using live current_price):
+            if not pd.isna(last['VWAP']) and current_price < (last['VWAP'] * 0.998):
                 return {
                     "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
-                    "signal": "HOLD", "thought": "🔒 [VWAP SHIELD]: ప్రైస్ VWAP కింద ఉంది (ఇన్స్టిట్యూషనల్ సెల్లింగ్). స్ట్రిక్ట్ రూల్ ప్రకారం కొనడం లేదు.",
+                    "signal": "HOLD", "thought": "🔒 [VWAP SHIELD]: ప్రైస్ ఈ రోజు VWAP కింద ఉంది (ఇన్స్టిట్యూషనల్ సెల్లింగ్). స్ట్రిక్ట్ రూల్ ప్రకారం కొనడం లేదు.",
                     "strategy": strat_used, "rsi": round(float(last['RSI']), 1), "trend": htf_status,
                     "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
                     "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
@@ -1955,19 +2118,20 @@ def process_symbol(sym):
                     "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
                 }
 
-            # Between 11:15 AM and 11:45 AM (Late morning high-conviction only):
+            # 6. Between 01:30 PM and 02:20 PM (High-conviction "Pakka Profit" momentum breakouts only):
             if curr_t > t_base_cutoff:
                 is_market_bullish = (n_status in ('BULLISH', 'STABLE', 'NEUTRAL'))
                 is_pakka_profit = (
                     is_market_bullish and
-                    (last['close'] >= last['VWAP'] * 0.999) and
+                    (current_price >= last['VWAP'] * 0.999) and
+                    (current_price >= last['EMA_21']) and
                     (last['EMA_9'] >= last['EMA_21'] * 0.999) and
-                    (strat_used in ('morning_momentum_breakout', 'institutional_volume_surge', 'order_block_bounce', 'morning_dip_bounce', 'trend_pullback_ema'))
+                    (strat_used in ('morning_momentum_breakout', 'institutional_volume_surge', 'order_block_bounce', 'trend_pullback_ema'))
                 )
                 if not is_pakka_profit:
                     return {
                         "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
-                        "signal": "HOLD", "thought": "⏰ [LATE MORNING CONVICTION]: 11:15 AM దాటింది. కేవలం హై-వాల్యూమ్ ఇన్స్టిట్యూషనల్ కన్ఫర్మేషన్ ఉన్నప్పుడు మాత్రమే ఎంట్రీ తీసుకుంటాను.",
+                        "signal": "HOLD", "thought": "⏰ [AFTERNOON HIGH-CONVICTION FILTER]: 01:30 PM దాటింది. మార్కెట్ స్ట్రాంగ్ గా ఉండి పక్కా ప్రాఫిట్ బ్రేక్‌అవుట్ కన్ఫర్మేషన్ ఉన్నప్పుడు మాత్రమే మధ్యాహ్నం ఎంట్రీ తీసుకుంటాను.",
                         "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
                         "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
                         "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
@@ -1975,7 +2139,7 @@ def process_symbol(sym):
                     }
                 is_afternoon_entry = True
 
-        max_positions = 2 if is_indian else (8 if is_scalp_style else MAX_ACTIVE_POSITIONS)
+        max_positions = (1 if (live_mode and HAS_ANGEL and angel_cash <= 750) else 2) if is_indian else (8 if is_scalp_style else MAX_ACTIVE_POSITIONS)
         
         with order_placement_lock:
             fresh_dca = load_dca_state()
@@ -2108,9 +2272,18 @@ def run_bot_loop():
     except Exception:
         pass
     loop_count = 0
+    was_standby = False
     while True:
-        loop_count += 1
         try:
+            if not acquire_or_renew_leader_lease(ttl_seconds=45):
+                if not was_standby:
+                    print(f"[{get_ist_now().strftime('%H:%M:%S IST')}] ⏸️ Standby mode: Another cloud worker holds leader lease ({_INSTANCE_ID}).", flush=True)
+                    was_standby = True
+                time.sleep(15)
+                continue
+            was_standby = False
+            loop_count += 1
+
             # Refresh any dashboard manual sell / panic command once per loop
             _refresh_remote_command()
 
@@ -2122,12 +2295,12 @@ def run_bot_loop():
                 except Exception as _e_sweep:
                     pass
 
-            # 🧠 AI Self-Preparing Profit Brain: Check pre-market homework & battle plan
+            # 🧠 AI Self-Preparing Profit Brain + Live Intraday TradingView & Win-Rate Calibration
             now_dt = get_ist_now()
             if loop_count == 1 or (loop_count % 30 == 0):
                 try:
                     import self_preparing_brain
-                    bp = db_helper.get_state('morning_battle_plan', {})
+                    bp = _get_cached_state('morning_battle_plan', {}, ttl=120.0) or {}
                     today_str = now_dt.strftime("%Y-%m-%d")
                     curr_t = now_dt.time()
                     m_open = datetime.strptime("09:15", "%H:%M").time()
@@ -2136,6 +2309,19 @@ def run_bot_loop():
                     if needs_prep or (is_pre_market and (loop_count % 60 == 0)):
                         log_status(f"[{now_dt.strftime('%H:%M:%S IST')}] 🧠 AI Self-Preparing Profit Brain: Running Pre-Market Warmup & Win-Rate Calibration...")
                         self_preparing_brain.prepare_for_trading()
+                        with _state_cache_lock:
+                            _state_cache.pop('morning_battle_plan', None)
+                            _state_cache.pop('overnight_research', None)
+                    # Refresh live TradingView institutional consensus & win-rate memory every ~30m during market hours
+                    if loop_count == 1 or (loop_count % 180 == 0):
+                        if now_dt.weekday() < 5 and m_open <= curr_t <= datetime.strptime("15:30", "%H:%M").time():
+                            tv_live = self_preparing_brain.fetch_tradingview_institutional_consensus(NSE_SYMBOLS)
+                            if tv_live:
+                                db_helper.save_state('live_tv_consensus', tv_live)
+                            self_preparing_brain.learn_from_trade_history()
+                            with _state_cache_lock:
+                                _state_cache.pop('live_tv_consensus', None)
+                                _state_cache.pop('ai_winrate_memory', None)
                 except Exception:
                     pass
             mode = get_current_trading_mode()
@@ -2163,19 +2349,28 @@ def run_bot_loop():
                 broker_name = "Binance Virtual"
 
             active_symbols = default_symbols
-            if os.path.exists('selected_symbol.txt'):
+            sel = None
+            try:
+                sel_doc = _get_cached_state('selected_symbol', {}, ttl=20.0)
+                if isinstance(sel_doc, dict) and sel_doc.get('selected'):
+                    sel = str(sel_doc.get('selected')).strip()
+            except Exception:
+                pass
+            if not sel and os.path.exists('selected_symbol.txt'):
                 try:
                     with open('selected_symbol.txt', 'r') as f:
                         sel = f.read().strip()
-                    if sel and sel not in ["ALL", "ALL_CRYPTO", "ALL_NSE", "ALL_DUAL"]:
-                        active_symbols = [sel]
-                    elif sel == "ALL_NSE":
-                        active_symbols = list(dict.fromkeys(NSE_SYMBOLS + custom_nse))
-                    elif sel == "ALL_CRYPTO":
-                        active_symbols = list(dict.fromkeys(CRYPTO_SYMBOLS + custom_crypto))
-                    elif sel in ["ALL_DUAL", "ALL"]:
-                        active_symbols = default_symbols
-                except: pass
+                except Exception:
+                    sel = None
+            if sel:
+                if sel not in ["ALL", "ALL_CRYPTO", "ALL_NSE", "ALL_DUAL"]:
+                    active_symbols = [sel]
+                elif sel == "ALL_NSE":
+                    active_symbols = list(dict.fromkeys(NSE_SYMBOLS + custom_nse))
+                elif sel == "ALL_CRYPTO":
+                    active_symbols = list(dict.fromkeys(CRYPTO_SYMBOLS + custom_crypto))
+                elif sel in ["ALL_DUAL", "ALL"]:
+                    active_symbols = default_symbols
 
             # 🛡️ Strict Mode Guard: If in ANGEL_LIVE or ANGEL_VIRTUAL, strictly scan Indian NSE Stocks only
             if mode in ("ANGEL_LIVE", "ANGEL_VIRTUAL"):
@@ -2188,6 +2383,15 @@ def run_bot_loop():
                     except: pass
                 else:
                     active_symbols = filtered_nse
+
+            # 🎯 Prioritize active_symbols by Morning Battle Plan rank (best setups get open slots first)
+            try:
+                bp_rank = _get_cached_state('morning_battle_plan', {}, ttl=300.0) or {}
+                rank_map = {item.get('symbol'): float(item.get('score', 0)) for item in bp_rank.get('all_ranked_stocks', []) if isinstance(item, dict)}
+                if rank_map:
+                    active_symbols = sorted(active_symbols, key=lambda s: rank_map.get(s, 0.0), reverse=True)
+            except Exception:
+                pass
 
             # ⚡ Batch-fetch all 26 NSE live LTPs in ONE Angel One API call (prevents AB1021 throttling)
             if HAS_ANGEL and any(s.endswith(('.NS', '.BO')) for s in active_symbols):
@@ -2207,12 +2411,7 @@ def run_bot_loop():
             actions_taken = [r['symbol'] for r in results if r and isinstance(r, dict) and r.get('action_taken') in ['BUY', 'SELL', 'DCA_BUY']]
             
             # 📡 Save Live Scan Status for AI Market Radar
-            cap_mode_saved = "High Profit"
-            if os.path.exists('settings.json'):
-                try:
-                    with open('settings.json', 'r') as f_s:
-                        cap_mode_saved = json.load(f_s).get('capital_mode', 'High Profit')
-                except: pass
+            cap_mode_saved = _get_bot_settings().get('capital_mode', 'High Profit')
 
             live_scan_data = {
                 "timestamp": get_ist_now().strftime('%Y-%m-%d %H:%M:%S'),

@@ -228,22 +228,6 @@ def merge_csv_data(csv_text, is_futures=False):
     except Exception as e:
         print(f"merge_csv_data write error: {e}", flush=True)
 
-    # 4. Asynchronous Cloud Sync: Sync to MongoDB Atlas in background thread with bulk_write
-    # This prevents blocking the UI for 15+ seconds while keeping MongoDB 100% updated!
-    def _async_bg_sync(records, target_col):
-        try:
-            c_db = get_mongo_db()
-            if c_db is not None and records:
-                from pymongo import UpdateOne
-                ops = [UpdateOne({"_id": k}, {"$set": clean_row}, upsert=True) for k, clean_row in records.items()]
-                if ops:
-                    c_db[target_col].bulk_write(ops, ordered=False)
-        except Exception:
-            pass
-
-    import threading
-    threading.Thread(target=_async_bg_sync, args=(all_records, col_name), daemon=True).start()
-
 def get_trade_history_df(is_futures=False):
     """
     Returns pandas DataFrame containing complete, unabridged trade history.

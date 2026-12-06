@@ -10,10 +10,10 @@ import streamlit as st
 
 @st.cache_data(ttl=20, show_spinner=False)
 def get_render_state():
-    worker_urls = [u for u in [os.getenv("BOT_WORKER_URL", "").strip(), "https://trading-bot-leaw.onrender.com", "https://antigravity-trading-bot.onrender.com"] if u]
+    worker_urls = [u for u in [os.getenv("BOT_WORKER_URL", "").strip(), "https://trading-bot-leaw.onrender.com"] if u]
     for url in worker_urls:
         try:
-            resp = requests.get(url, timeout=1.5)
+            resp = requests.get(url, timeout=3.5)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
@@ -108,9 +108,29 @@ def _send_bot_command(cmd_str):
     except Exception:
         pass
 
+def _is_cloud_worker_alive():
+    """Avoid spawning a duplicate bot loop in Streamlit if the Render worker is already active."""
+    try:
+        if RENDER_STATE and isinstance(RENDER_STATE.get("heartbeat"), dict):
+            lp = float(RENDER_STATE["heartbeat"].get("last_ping", 0) or 0)
+            if (time.time() - lp) < 120:
+                return True
+        hb = db_helper.get_state("bot_heartbeat", {})
+        if isinstance(hb, dict):
+            lp = float(hb.get("last_ping", 0) or 0)
+            if (time.time() - lp) < 90:
+                return True
+    except Exception:
+        pass
+    return False
+
 def start_bot_thread(force=False):
     global _bg_bot_thread, _bg_futures_thread
     started = False
+
+    # If dedicated cloud worker (Render) or standalone process is active, dashboard stays UI-only
+    if not force and (_is_standalone_bot_running() or _is_cloud_worker_alive()):
+        return False
 
     # Ensure Futures 5x worker runs automatically in Crypto Paper / Dual modes
     live_names = {t.name for t in threading.enumerate() if t.is_alive()}
@@ -118,11 +138,7 @@ def start_bot_thread(force=False):
         _bg_futures_thread = threading.Thread(target=_run_futures_bot_bg, name="AntigravityFuturesThread", daemon=True)
         _bg_futures_thread.start()
 
-    # 1. If running locally with standalone binance_bot.py, avoid duplicate
-    if not force and _is_standalone_bot_running():
-        return False
-
-    # 2. Check if spot/equity thread is already running in this Python process
+    # Check if spot/equity thread is already running in this Python process
     if "AntigravityBotThread" in live_names:
         return False
 
@@ -344,9 +360,14 @@ except ImportError:
     except ImportError:
         genai = None
 
-# Google Gemini API Key Setup
-GEMINI_API_KEY = "AQ.Ab8RN6KSOIMcia4BvnmtR5CxhuTrDJ7jQxe9MmwfCPXIDRQ_Ig"
-if not HAS_NEW_GENAI and genai is not None:
+# Google Gemini API Key Setup (Environment / Secrets / Sidebar-input)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+if not GEMINI_API_KEY:
+    try:
+        GEMINI_API_KEY = str(st.secrets.get("GEMINI_API_KEY", "") or "")
+    except Exception:
+        GEMINI_API_KEY = ""
+if not HAS_NEW_GENAI and genai is not None and GEMINI_API_KEY:
     try:
         genai.configure(api_key=GEMINI_API_KEY)
     except Exception:
@@ -728,45 +749,44 @@ mode_options = [
     "💰 Live Trading (Binance Real Money)"
 ]
 
-saved_mode = "🇮🇳💰 Angel One Live Trading (Real Indian Stocks)"
-# 1. Check MongoDB Cloud state first (highest priority across Streamlit Cloud & Render)
+def _map_mode_label(raw_str):
+    c = str(raw_str or "").strip().lower()
+    if "angel_virtual" in c or ("angel" in c and ("virtual" in c or "practice" in c)):
+        return "🇮🇳🎮 Angel One Virtual Trading (₹ Practice - Zero Real Risk)"
+    if "angel" in c:
+        return "🇮🇳💰 Angel One Live Trading (Real Indian Stocks)"
+    if "paper" in c or "binance_paper" in c:
+        return "📝 Binance Paper Trading (Crypto 24/7 Practice)"
+    if "dual" in c:
+        return "🌐🇮🇳 Dual Trading (Crypto 24/7 + Indian Stocks NSE)"
+    if "zerodha" in c or "indian" in c or "nse" in c:
+        return "🇮🇳 Paper Trading (Indian Stocks - Zerodha Virtual)"
+    if "binance_live" in c or ("live" in c and "angel" not in c):
+        return "💰 Live Trading (Binance Real Money)"
+    return None
+
+saved_mode = "🇮🇳🎮 Angel One Virtual Trading (₹ Practice - Zero Real Risk)"
+cloud_mode_val = None
+# 1. Check MongoDB Cloud state first (authoritative source of truth across Render & Streamlit)
 try:
     c_doc = db_helper.get_state('trading_mode')
     if c_doc:
-        c_val = str(c_doc.get('mode', c_doc) if isinstance(c_doc, dict) else c_doc).lower()
-        if "angel_virtual" in c_val or ("angel" in c_val and ("virtual" in c_val or "practice" in c_val)):
-            saved_mode = "🇮🇳🎮 Angel One Virtual Trading (₹ Practice - Zero Real Risk)"
-        elif "angel" in c_val:
-            saved_mode = "🇮🇳💰 Angel One Live Trading (Real Indian Stocks)"
-        elif "paper" in c_val or "binance_paper" in c_val:
-            saved_mode = "📝 Binance Paper Trading (Crypto 24/7 Practice)"
-        elif "dual" in c_val:
-            saved_mode = "🌐🇮🇳 Dual Trading (Crypto 24/7 + Indian Stocks NSE)"
-        elif "zerodha" in c_val or "nse" in c_val or "indian" in c_val:
-            saved_mode = "🇮🇳 Paper Trading (Indian Stocks - Zerodha Virtual)"
-        elif "binance_live" in c_val or ("live" in c_val and "angel" not in c_val):
-            saved_mode = "💰 Live Trading (Binance Real Money)"
+        cloud_mode_val = str(c_doc.get('mode', c_doc) if isinstance(c_doc, dict) else c_doc).strip()
+        mapped = _map_mode_label(cloud_mode_val)
+        if mapped:
+            saved_mode = mapped
 except Exception:
     pass
 
-# 2. Check local trading_mode.txt fallback
-if os.path.exists('trading_mode.txt'):
+# 2. Local trading_mode.txt fallback ONLY when MongoDB has no mode saved
+if not cloud_mode_val and os.path.exists('trading_mode.txt'):
     try:
         with open('trading_mode.txt', 'r') as f:
-            c = f.read().strip().lower()
-            if "angel_virtual" in c or ("angel" in c and ("virtual" in c or "practice" in c)):
-                saved_mode = "🇮🇳🎮 Angel One Virtual Trading (₹ Practice - Zero Real Risk)"
-            elif "angel" in c:
-                saved_mode = "🇮🇳💰 Angel One Live Trading (Real Indian Stocks)"
-            elif "paper" in c or "binance_paper" in c:
-                saved_mode = "📝 Binance Paper Trading (Crypto 24/7 Practice)"
-            elif "dual" in c:
-                saved_mode = "🌐🇮🇳 Dual Trading (Crypto 24/7 + Indian Stocks NSE)"
-            elif "zerodha" in c or "indian" in c or "nse" in c:
-                saved_mode = "🇮🇳 Paper Trading (Indian Stocks - Zerodha Virtual)"
-            elif "binance_live" in c or ("live" in c and "angel" not in c):
-                saved_mode = "💰 Live Trading (Binance Real Money)"
-    except: pass
+            mapped = _map_mode_label(f.read())
+            if mapped:
+                saved_mode = mapped
+    except Exception:
+        pass
 
 mode_idx = mode_options.index(saved_mode) if saved_mode in mode_options else 0
 trading_mode = st.sidebar.radio("⚡ 1-Click Trading Mode Switch", mode_options, index=mode_idx)
@@ -778,7 +798,7 @@ is_angel_live = ("Angel" in trading_mode and not is_angel_virtual)
 is_angel_mode = (is_angel_live or is_angel_virtual)
 is_zerodha_mode = ("Zerodha" in trading_mode or is_dual_mode or is_angel_mode)
 
-# Persist mode selection immediately to both local file and MongoDB Atlas
+# Persist mode selection only if missing in cloud or changed by user
 try:
     if is_angel_virtual:
         clean_mode_str = "ANGEL_VIRTUAL"
@@ -794,10 +814,13 @@ try:
         clean_mode_str = "BINANCE_PAPER"
     with open('trading_mode.txt', 'w') as f:
         f.write(clean_mode_str)
-    db_helper.save_state('trading_mode', {'mode': clean_mode_str})
+    if cloud_mode_val != clean_mode_str:
+        db_helper.save_state('trading_mode', {'mode': clean_mode_str})
     if st.session_state.get('last_selected_mode') != clean_mode_str:
+        prev_mode = st.session_state.get('last_selected_mode')
         st.session_state['last_selected_mode'] = clean_mode_str
-        st.toast(f"⚡ మోడ్ మారింది: {clean_mode_str}! స్కానర్ వెంటనే స్విచ్ అయ్యింది.", icon="🔄")
+        if prev_mode is not None:
+            st.toast(f"⚡ మోడ్ మారింది: {clean_mode_str}! స్కానర్ వెంటనే స్విచ్ అయ్యింది.", icon="🔄")
 except Exception:
     pass
 
@@ -871,12 +894,20 @@ else:
 import json
 
 
-# Load existing settings or defaults
+# Load existing settings from MongoDB Cloud first, falling back to settings.json
+bot_settings = {}
 try:
-    with open('settings.json', 'r') as f:
-        bot_settings = json.load(f)
-except:
-    bot_settings = {"risk_level": "Moderate (Smart AI)", "trading_style": "Scalping (Fast)", "panic_mode": False}
+    cloud_set = db_helper.get_state('bot_settings', {})
+    if isinstance(cloud_set, dict) and cloud_set:
+        bot_settings = cloud_set
+except Exception:
+    bot_settings = {}
+if not bot_settings:
+    try:
+        with open('settings.json', 'r') as f:
+            bot_settings = json.load(f)
+    except Exception:
+        bot_settings = {"risk_level": "Moderate (Smart AI)", "trading_style": "Scalping (Fast)", "capital_mode": "High Profit", "panic_mode": False}
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("🛠️ AI Advanced Settings")
@@ -938,19 +969,24 @@ panic = safe_button("🛑 EMERGENCY PANIC STOP", is_sidebar=True, help="Immediat
 
 st.sidebar.markdown("<br>", unsafe_allow_html=True)
 if st.sidebar.button("🔄 Reset Balance to ₹50,000", help="Clears old test orders and resets virtual balance to ₹50,000.00"):
+    try:
+        db_helper.reset_trade_history(is_futures=False)
+        db_helper.save_state('dca_state', {})
+    except Exception:
+        pass
     if os.path.exists('trades_log.csv'):
         try:
-            import time
             os.rename('trades_log.csv', f'trades_log_bak_{int(time.time())}.csv')
-        except: pass
+        except Exception:
+            pass
         with open('trades_log.csv', 'w') as f_res:
             f_res.write("Time,Symbol,Action,Price,Shares,Profit\n")
     with open('dca_state.json', 'w') as f_dres:
         f_dres.write("{}\n")
-    st.toast("✅ Balance reset to ₹50,000.00!", icon="💰")
+    st.toast("✅ Cloud & local balance reset cleanly!", icon="💰")
     st.rerun()
 
-# Update settings if changed
+# Update settings if changed (persist to BOTH MongoDB Cloud & local settings.json)
 if (new_style != bot_settings.get("trading_style") or 
     new_risk != bot_settings.get("risk_level") or 
     selected_cap_mode != bot_settings.get("capital_mode") or 
@@ -960,16 +996,25 @@ if (new_style != bot_settings.get("trading_style") or
     bot_settings["capital_mode"] = selected_cap_mode
     if panic:
         bot_settings["panic_mode"] = True
+        _send_bot_command("PANIC_SELL_ALL")
         st.sidebar.error("🚨 Panic Mode Activated! Liquidating all open positions...")
-    
+
+    try:
+        db_helper.save_state('bot_settings', bot_settings)
+    except Exception:
+        pass
     with open('settings.json', 'w') as f:
         json.dump(bot_settings, f)
-    st.toast("✅ Settings Updated Successfully!", icon="⚙️")
+    st.toast("✅ Settings Synced to Cloud Bot!", icon="⚙️")
     
 if bot_settings.get("panic_mode"):
     st.sidebar.warning("⚠️ Bot is currently in PANIC STOP mode. Click restart below to resume trading.")
     if st.sidebar.button("▶️ Resume Trading"):
         bot_settings["panic_mode"] = False
+        try:
+            db_helper.save_state('bot_settings', bot_settings)
+        except Exception:
+            pass
         with open('settings.json', 'w') as f:
             json.dump(bot_settings, f)
         st.rerun()
@@ -1836,11 +1881,12 @@ for f_sym, f_info in futures_positions.items():
     if f_live <= 0: f_live = f_entry
     
     if f_side == 'LONG':
-        f_pnl_usd = (f_live - f_entry) * f_qty
+        f_pnl_raw = (f_live - f_entry) * f_qty
     else:
-        f_pnl_usd = (f_entry - f_live) * f_qty
-        
-    f_pnl_inr = f_pnl_usd * USD_TO_INR
+        f_pnl_raw = (f_entry - f_live) * f_qty
+
+    is_fut_nse = f_sym.endswith('.NS') or f_sym.endswith('.BO') or f_sym.startswith('^')
+    f_pnl_inr = f_pnl_raw if is_fut_nse else (f_pnl_raw * USD_TO_INR)
     f_roe = (f_pnl_inr / f_margin) * 100.0 if f_margin > 0 else 0.0
     futures_floating_pnl += f_pnl_inr
     per_futures_pnl[f_sym] = {
@@ -2079,16 +2125,16 @@ st.markdown("<br>", unsafe_allow_html=True)
 # 🌟 3. TOP-LEVEL PRO WEB TABS (100% SEPARATED BETWEEN MODES)
 # -------------------------------------------------------------
 if is_angel_mode:
-    tab_pos, tab_virtual, tab_mind, tab_charts, tab_orders, tab_search, tab_voice = st.tabs([
+    tab_pos, tab_virtual, tab_futures, tab_mind, tab_charts, tab_orders, tab_search, tab_voice = st.tabs([
         "📌 Live Positions (Angel One)",
         "🎮 Angel One Virtual Trading (₹ Practice)",
+        "🚀 AI Futures (Virtual 5x LONG & SHORT)",
         "🧠 AI Brain & NSE Reasoning",
         "📊 NSE Live Charts & Patterns",
         "📋 Angel One Orders & Settlement History",
         "🔍 NSE 25 Momentum Screener",
         "💬 AI Assistant"
     ])
-    tab_futures = None
 else:
     tab_pos, tab_futures, tab_mind, tab_charts, tab_orders, tab_search, tab_voice = st.tabs([
         "📌 Live Positions (Crypto Paper Spot)",
@@ -2319,31 +2365,50 @@ if is_angel_mode and tab_virtual is not None:
 # =============================================================
 if tab_futures is not None:
     with tab_futures:
-        st.markdown("### 🚀 Crypto Futures Paper Trading (5x Leverage)")
-        st.caption("Simulated institutional paper trading with ₹5,000/trade margin, 5x leverage, and strict loss-protection guards. Real-time PnL updates:")
+        if is_angel_mode:
+            st.markdown("### 🚀 NSE AI Virtual Futures Simulator (5x LONG & SHORT — ₹0 Real Money Risk)")
+            st.caption("🔒 100% పేపర్ సిమ్యులేటర్: నిఫ్టీ 50, బ్యాంక్‌నిఫ్టీ & టాప్ NSE స్టాక్స్ పై LONG (బుల్లిష్) మరియు SHORT (బేరిష్) AI ట్రేడ్స్ (₹5,000 మార్జిన్, 5x లివరేజ్, 2:1 రిస్క్-రివార్డ్). మీ Angel One రియల్ క్యాష్ టచ్ అవ్వదు.")
+        else:
+            st.markdown("### 🚀 Crypto Futures Paper Trading (5x Leverage)")
+            st.caption("Simulated institutional paper trading with ₹5,000/trade margin, 5x leverage, and strict 2:1 risk-protection guards. Real-time PnL updates:")
         
         futures_state = get_state_smart('fo_state')
+        if is_angel_mode and isinstance(futures_state, dict):
+            futures_state = {k: v for k, v in futures_state.items() if k.endswith('.NS') or k.endswith('.BO') or k.startswith('^')}
+        elif isinstance(futures_state, dict):
+            futures_state = {k: v for k, v in futures_state.items() if not (k.endswith('.NS') or k.endswith('.BO') or k.startswith('^'))}
                 
         if not futures_state:
-            st.info("No active futures positions open currently. Waiting for institutional confluence (SMC + EMA Crossover)...")
+            st.info("No active futures positions open currently. Waiting for institutional HTF + ADX + Opening Range confluence (LONG/SHORT)...")
         else:
             f_rows = []
             for fsym, finfo in futures_state.items():
                 f_pinfo = live_prices.get(fsym, {})
-                f_live = f_pinfo.get("price", float(finfo['entry_price']))
+                f_live = float(f_pinfo.get("price", 0.0) or 0.0)
+                if f_live <= 0:
+                    f_live = float(scanned_assets.get(fsym, {}).get("price", 0.0) or 0.0)
+                if f_live <= 0:
+                    try:
+                        f_live = float(yf.Ticker(fsym).fast_info.get('lastPrice', 0.0) or 0.0)
+                    except Exception:
+                        f_live = 0.0
                 f_entry = float(finfo['entry_price'])
+                if f_live <= 0:
+                    f_live = f_entry
                 f_side = finfo['side']
                 f_qty = float(finfo['qty'])
                 f_margin = float(finfo['margin'])
                 f_lev = int(finfo['leverage'])
+                is_f_nse = fsym.endswith('.NS') or fsym.endswith('.BO') or fsym.startswith('^')
+                c_sym_f = "₹" if is_f_nse else "$"
                 
                 if f_side == 'LONG':
-                    f_pnl_usd = (f_live - f_entry) * f_qty
+                    f_pnl_raw = (f_live - f_entry) * f_qty
                 else:
-                    f_pnl_usd = (f_entry - f_live) * f_qty
+                    f_pnl_raw = (f_entry - f_live) * f_qty
                     
-                f_pnl_inr = f_pnl_usd * USD_TO_INR
-                f_roe = (f_pnl_inr / f_margin) * 100.0
+                f_pnl_inr = f_pnl_raw if is_f_nse else (f_pnl_raw * USD_TO_INR)
+                f_roe = (f_pnl_inr / f_margin) * 100.0 if f_margin > 0 else 0.0
                 
                 pnl_c = "#00e676" if f_pnl_inr >= 0 else "#ff5252"
                 side_bg = "#004d40" if f_side == 'LONG' else "#4a148c"
@@ -2352,8 +2417,8 @@ if tab_futures is not None:
                     f"<tr>"
                     f"<td><b style='color:#e0e3eb;'>{fsym}</b></td>"
                     f"<td><span style='background:{side_bg};padding:3px 6px;border-radius:4px;font-weight:bold;'>{f_side}</span> {f_lev}x</td>"
-                    f"<td>${f_entry:,.4f}</td>"
-                    f"<td style='color:#00bcd4;'>${f_live:,.4f}</td>"
+                    f"<td>{c_sym_f}{f_entry:,.2f}</td>"
+                    f"<td style='color:#00bcd4;'>{c_sym_f}{f_live:,.2f}</td>"
                     f"<td>₹{f_margin:,.2f}</td>"
                     f"<td style='color:{pnl_c};font-weight:bold;'>₹{f_pnl_inr:+.2f} ({f_roe:+.2f}%)</td>"
                     f"</tr>"
@@ -2375,7 +2440,7 @@ if tab_futures is not None:
             st.markdown(f_table, unsafe_allow_html=True)
             
             st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
-            st.markdown("##### 🔍 Click any coin below to inspect live candlestick chart & AI pattern:")
+            st.markdown("##### 🔍 Click any asset below to inspect live candlestick chart & AI pattern:")
             f_cols = st.columns(max(1, len(futures_state)))
             for f_idx, fsym_btn in enumerate(futures_state.keys()):
                 with f_cols[f_idx]:
@@ -3305,19 +3370,25 @@ with tab_voice:
         t = final_prompt.lower()
         
         # 🌟 1. IF REAL GEMINI KEY IS PROVIDED -> USE GOOGLE GEMINI FLASH!
-        gem_key_to_use = st.session_state.get('saved_gemini_key', '')
+        gem_key_to_use = st.session_state.get('saved_gemini_key', '') or GEMINI_API_KEY
         gem_answered = False
         response = ""
         
         if gem_key_to_use and gem_key_to_use.startswith("AIza"):
             try:
+                bp_ctx = db_helper.get_state('morning_battle_plan', {}) or {}
+                top3_ctx = [p.get('clean_name') for p in bp_ctx.get('top_3_picks', []) if isinstance(p, dict)]
+                fo_ctx = db_helper.get_state('fo_state', {}) or {}
                 sys_prompt = f"""You are 'Antigravity Scammer Brain 🥷', a smart, loyal AI trading assistant for your boss.
 Answer concisely in 2-4 sentences in natural Telugu-English conversational style (address them as Boss).
 Current Portfolio Context:
+- Trading Mode: {trading_mode}
 - Available Free Cash: ₹{available_cash:,.2f}
 - Invested Exposure: ₹{invested_amount:,.2f}
 - Net Portfolio Value: ₹{portfolio_value:,.2f}
-- Active Open Positions: {list(dca_positions.keys()) if dca_positions else 'None'}
+- Active Spot Positions: {list(dca_positions.keys()) if dca_positions else 'None'}
+- Active AI Futures Positions (5x Sim): {list(fo_ctx.keys()) if fo_ctx else 'None'}
+- Morning Battle Plan Regime: {bp_ctx.get('regime', 'N/A')} | Top Picks: {top3_ctx}
 - Live Floating PnL: ₹{total_floating_pnl:+,.2f}
 
 Boss asks: "{final_prompt}" """
