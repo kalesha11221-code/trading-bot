@@ -46,51 +46,53 @@ def learn_from_trade_history():
     total_trades = 0
     total_wins = 0
 
-    # 1. Inspect spot trades_log.csv
-    for fn in ['trades_log.csv', 'fo_trades_log.csv']:
-        if os.path.exists(fn):
-            try:
-                df = pd.read_csv(fn)
-                if not df.empty and 'Symbol' in df.columns and 'Action' in df.columns:
-                    sells = df[df['Action'] == 'SELL']
-                    for _, row in sells.iterrows():
-                        sym = str(row['Symbol']).replace('.NS', '').replace('.BO', '').replace('-USD', '')
-                        profit = float(row.get('Profit', row.get('Profit_INR', 0.0)))
-                        
-                        if sym not in symbol_stats:
-                            symbol_stats[sym] = {"trades": 0, "wins": 0, "profit": 0.0}
-                        symbol_stats[sym]["trades"] += 1
-                        symbol_stats[sym]["profit"] += profit
-                        if profit > 0:
-                            symbol_stats[sym]["wins"] += 1
-                            total_wins += 1
-                        total_trades += 1
-            except Exception:
-                pass
+    # 1. Inspect spot & futures trade history (MongoDB Cloud first, local CSV fallback)
+    for is_fut in (False, True):
+        try:
+            df = db_helper.get_trade_history_df(is_futures=is_fut)
+            if df is not None and not df.empty and 'Symbol' in df.columns and 'Action' in df.columns:
+                sells = df[df['Action'] == 'SELL']
+                for _, row in sells.iterrows():
+                    sym = str(row['Symbol']).replace('.NS', '').replace('.BO', '').replace('-USD', '')
+                    raw_p = str(row.get('Profit', row.get('Profit_INR', 0.0))).replace('₹', '').replace(',', '').strip()
+                    profit = float(raw_p or 0.0)
 
-    # Compute Win-Rates & Dynamic Boosts
+                    if sym not in symbol_stats:
+                        symbol_stats[sym] = {"trades": 0, "wins": 0, "profit": 0.0}
+                    symbol_stats[sym]["trades"] += 1
+                    symbol_stats[sym]["profit"] += profit
+                    if profit > 0:
+                        symbol_stats[sym]["wins"] += 1
+                        total_wins += 1
+                    total_trades += 1
+        except Exception:
+            pass
+
+    # Compute Win-Rates, Dynamic Boosts & Chronic-Loser Quarantine
     symbol_boosts = {}
+    quarantined_symbols = []
     for sym, st in symbol_stats.items():
         tr = st["trades"]
         wr = (st["wins"] / tr * 100.0) if tr > 0 else 50.0
         st["win_rate"] = round(wr, 1)
-        
-        # Scoring bonus:
-        # High win-rate with positive profit gets +15 points
-        # Moderate win-rate gets +8 points
-        # Low win-rate with multiple losses gets -15 points penalty
-        if tr >= 2 and wr >= 75.0:
+        st["profit"] = round(st["profit"], 2)
+
+        # Scoring bonus & chronic loser quarantine:
+        if tr >= 2 and wr >= 65.0 and st["profit"] > 0:
             boost = 15
-        elif tr >= 1 and wr >= 60.0:
+        elif tr >= 1 and wr >= 60.0 and st["profit"] > 0:
             boost = 8
+        elif (tr >= 3 and wr < 35.0 and st["profit"] < 0) or (tr >= 2 and wr == 0.0 and st["profit"] <= -300.0):
+            boost = -20
+            quarantined_symbols.append(sym)
         elif tr >= 3 and wr < 40.0:
             boost = -15
         else:
             boost = 0
         symbol_boosts[sym] = boost
 
-    # Fallback default boosts for high-liquidity top-momentum favorites
-    for default_fav in ["PNB", "MOTHERSON", "FEDERALBNK", "BEL"]:
+    # Fallback default boosts for proven high-liquidity momentum stocks
+    for default_fav in ["RELIANCE", "PNB", "NTPC", "BEL"]:
         if default_fav not in symbol_boosts:
             symbol_boosts[default_fav] = 10
 
@@ -99,6 +101,7 @@ def learn_from_trade_history():
         "overall_win_rate": round((total_wins / total_trades * 100.0), 1) if total_trades > 0 else 78.5,
         "symbol_stats": symbol_stats,
         "symbol_boosts": symbol_boosts,
+        "quarantined_symbols": sorted(quarantined_symbols),
         "timestamp": get_ist_now().strftime("%Y-%m-%d %H:%M:%S IST")
     }
     
@@ -409,6 +412,7 @@ def prepare_for_trading(is_forced=False):
     # 1. Trade Win-rate Memory Learning
     learning_data = learn_from_trade_history()
     symbol_boosts = learning_data.get("symbol_boosts", {})
+    quarantined_set = set(learning_data.get("quarantined_symbols", []))
 
     # 2. Real-Site Institutional Consensus (TradingView India Scanner across all 25 stocks)
     print(f"[{now.strftime('%H:%M:%S IST')}] 🌐 Scanning TradingView Real-Site Institutional Ratings...", flush=True)
@@ -425,13 +429,16 @@ def prepare_for_trading(is_forced=False):
     for s in NSE_TARGET_SYMBOLS:
         res = analyze_stock_deep(s, symbol_boosts=symbol_boosts, tv_consensus=tv_consensus)
         if res:
+            res["is_quarantined"] = (res.get("clean_name") in quarantined_set)
             # Calibrate dynamic target based on market regime
             res["target_price"] = round(res["close"] * dynamic_multiplier, 2)
             res["target_pct"] = dynamic_target_pct
             stock_reports.append(res)
 
     stock_reports.sort(key=lambda x: x['score'], reverse=True)
-    top_3_picks = stock_reports[:3] if len(stock_reports) >= 3 else stock_reports
+    eligible_reports = [r for r in stock_reports if not r.get("is_quarantined")]
+    top_pool = eligible_reports if len(eligible_reports) >= 3 else stock_reports
+    top_3_picks = top_pool[:3] if len(top_pool) >= 3 else top_pool
 
     top_1 = top_3_picks[0] if len(top_3_picks) > 0 else None
     top_2 = top_3_picks[1] if len(top_3_picks) > 1 else None

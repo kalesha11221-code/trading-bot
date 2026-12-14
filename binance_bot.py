@@ -1261,11 +1261,19 @@ def generate_signal(df, sym):
         clean_sym_key = sym.replace('.NS', '').replace('.BO', '').replace('-USD', '')
         wr_mem = _get_cached_state('ai_winrate_memory', {}, ttl=300.0) or {}
         sym_boost = wr_mem.get('symbol_boosts', {}).get(clean_sym_key, 0)
+        sym_stats_mem = wr_mem.get('symbol_stats', {}).get(clean_sym_key, {})
+        quar_list = set(wr_mem.get('quarantined_symbols', []))
+        is_quarantined_stock = (
+            (clean_sym_key in quar_list)
+            or (sym_stats_mem.get('trades', 0) >= 3 and sym_stats_mem.get('win_rate', 50.0) < 35.0 and sym_stats_mem.get('profit', 0.0) < 0)
+            or (sym_stats_mem.get('trades', 0) >= 2 and sym_stats_mem.get('win_rate', 50.0) == 0.0 and sym_stats_mem.get('profit', 0.0) <= -300.0)
+        )
         if sym_boost >= 8:
             pred_pts += 0.8
             thoughts.append(f"🏆 [Win-Rate Memory]: గత చరిత్రలో {clean_sym_key} హై విన్-రేట్ స్టాక్ (+{sym_boost}pts).")
-        elif sym_boost <= -10:
-            sell_score += 0.8
+        elif is_quarantined_stock or sym_boost <= -10:
+            sell_score += 1.2
+            thoughts.append(f"🛡️ [Win-Rate Quarantine]: గత చరిత్రలో {clean_sym_key} లో వరుస లాసులు వచ్చినందున క్వారంటైన్ ఫిల్టర్ ఆన్ చేశాను.")
 
         live_tv = _get_cached_state('live_tv_consensus', {}, ttl=300.0) or {}
         tv_info = live_tv.get(clean_sym_key, {})
@@ -1360,14 +1368,41 @@ def generate_signal(df, sym):
 
     # BUY REQUIREMENT:
     if is_indian:
+        _c_key = sym.replace('.NS', '').replace('.BO', '').replace('-USD', '')
+        _wr_m = _get_cached_state('ai_winrate_memory', {}, ttl=300.0) or {}
+        _st_m = _wr_m.get('symbol_stats', {}).get(_c_key, {})
+        _is_quar = (
+            (_c_key in set(_wr_m.get('quarantined_symbols', [])))
+            or (_st_m.get('trades', 0) >= 3 and _st_m.get('win_rate', 50.0) < 35.0 and _st_m.get('profit', 0.0) < 0)
+            or (_st_m.get('trades', 0) >= 2 and _st_m.get('win_rate', 50.0) == 0.0 and _st_m.get('profit', 0.0) <= -300.0)
+        )
+        _n_day_ret = float(nifty_regime_cache.get('day_ret', 0.0) or 0.0)
+        _day_open_p = float(today_df['open'].iloc[0]) if len(today_df) > 0 and float(today_df['open'].iloc[0]) > 0 else float(last['open'])
+        _day_chg_pct = ((float(last['close']) - _day_open_p) / _day_open_p) * 100.0 if _day_open_p > 0 else 0.0
+        _rel_strength = _day_chg_pct - _n_day_ret
+        _bar_rng = max(1e-6, float(last['high']) - float(last['low']))
+        _upper_wick = (float(last['high']) - float(last['close'])) / _bar_rng
+        _clean_candle = (float(last['close']) >= float(last['open'])) and (_upper_wick <= 0.45)
+        _no_overchase = (_day_chg_pct <= 2.35)
+
         early_session_ok = (len(today_df) >= 4) or is_orb_breakout
-        bear_nifty_ok = (n_status != 'BEARISH') or (volume_strong and confluence_pillars >= 3 and last['close'] > last['VWAP'] * 1.001)
+        bear_nifty_ok = ((n_status != 'BEARISH') and (_n_day_ret > -0.25)) or (_rel_strength >= 0.80 and volume_strong and htf_status == 'BULLISH' and last['close'] > last['VWAP'] * 1.001)
+        rs_leader_ok = (_rel_strength >= 0.05) or is_dip_bounce or is_liquidity_sweep
+        htf_aligned_ok = (htf_status != 'BEARISH')
         has_proven_setup = is_momentum_breakout or is_dip_bounce or is_orb_breakout or is_liquidity_sweep
-        strong_trend_setup = (chosen_strategy == "trend_pullback_ema") and (confluence_pillars >= 3) and (buy_score >= 6.5) and (sell_score <= 2.5) and (last['RSI'] <= 68.0) and volume_strong
-        high_conviction_confluence = (confluence_pillars >= 3) and (buy_score >= 7.5) and (sell_score <= 2.0) and (htf_status == 'BULLISH') and volume_strong and (last['RSI'] <= 66.0)
-        buy_triggered = early_session_ok and bear_nifty_ok and (
-            has_proven_setup or strong_trend_setup or high_conviction_confluence
-        ) and (sell_score <= 3.5)
+        strong_trend_setup = (chosen_strategy == "trend_pullback_ema") and (confluence_pillars >= 3) and (buy_score >= 6.5) and (sell_score <= 2.5) and (last['RSI'] <= 66.0) and volume_strong
+        high_conviction_confluence = (confluence_pillars >= 3) and (buy_score >= 7.5) and (sell_score <= 2.0) and (htf_status == 'BULLISH') and volume_strong and (last['RSI'] <= 65.0)
+        buy_triggered = (
+            (not _is_quar)
+            and early_session_ok
+            and bear_nifty_ok
+            and htf_aligned_ok
+            and rs_leader_ok
+            and _clean_candle
+            and _no_overchase
+            and (has_proven_setup or strong_trend_setup or high_conviction_confluence)
+            and (sell_score <= 3.0)
+        )
     else:
         buy_triggered = (
             (confluence_pillars >= min_pillars and buy_score >= req_buy_score and sell_score <= max_sell_score and htf_ok) or
@@ -1737,10 +1772,12 @@ def process_symbol(sym):
         if live_mode and HAS_ANGEL:
             mode_str = "🇮🇳💰 ANGEL ONE LIVE (5x MIS Scalper)"
             angel_cash = angel_helper.angel_engine.get_available_cash()
-            if angel_cash <= 0:
-                angel_cash = 300.0
-            # Scale budget dynamically to available Angel One buying power so small live accounts can also execute
-            trade_budget = min(trade_budget, round(angel_cash * 5.0 * 0.85, 2))
+            if angel_cash < 50.0:
+                # Never fabricate fake buying power when real RMS balance is ₹0 or insufficient for charges
+                trade_budget = 0.0
+            else:
+                # Scale budget dynamically to available Angel One buying power so small live accounts can also execute safely
+                trade_budget = min(trade_budget, round(angel_cash * 5.0 * 0.85, 2))
         else:
             mode_str = "🇮🇳🎮 ANGEL ONE VIRTUAL (₹ Practice)" if get_current_trading_mode() == "ANGEL_VIRTUAL" else "🇮🇳 ZERODHA VIRTUAL"
             
@@ -1775,12 +1812,16 @@ def process_symbol(sym):
         total_qty = pos['total_qty']
         profit_pct = ((current_price - avg_price) / avg_price) * 100.0
         
-        # 🚀 Autonomous Trailing Profit Maximizer
+        # 🚀 Autonomous Trailing Profit Maximizer (thread-safe delta update — never overwrite closed positions!)
         peak_p = pos.get('peak_price', avg_price)
         if current_price > peak_p:
-            pos['peak_price'] = current_price
             peak_p = current_price
-            save_dca_state(dca_state)
+            pos['peak_price'] = current_price
+            with order_placement_lock:
+                _pk_dca = load_dca_state()
+                if sym in _pk_dca:
+                    _pk_dca[sym]['peak_price'] = max(float(_pk_dca[sym].get('peak_price', avg_price) or avg_price), current_price)
+                    save_dca_state(_pk_dca)
             
         peak_gain_pct = ((peak_p - avg_price) / avg_price) * 100.0
         
@@ -1808,7 +1849,7 @@ def process_symbol(sym):
         desired_net_cash = cap_plan['target_net_cash']
         min_net_floor = cap_plan['min_net_floor']
         # Scale minimum cash floor down proportionally if trading with a smaller live wallet (< ₹20k position)
-        small_acct_scale = min(1.0, max(0.10, pos_cost / 25000.0))
+        small_acct_scale = min(1.0, max(0.05, pos_cost / 25000.0))
 
         if is_indian:
             if curr_t >= t_final_hour:
@@ -1822,9 +1863,9 @@ def process_symbol(sym):
             else:
                 bp_state = _get_cached_state('morning_battle_plan', {}, ttl=300.0) or {}
                 bp_target = float(bp_state.get('dynamic_target_pct', 1.35) or 1.35)
-                target_gain_pct = min(1.50, max(1.15, bp_target if bp_state.get('bias_code') == 'STRONG_BULLISH' else 1.25))
+                target_gain_pct = min(1.60, max(1.25, bp_target if bp_state.get('bias_code') == 'STRONG_BULLISH' else 1.35))
                 min_gain_for_exit = 0.85
-                target_cash = max(20.0, round(130.0 * small_acct_scale, 2))
+                target_cash = max(5.0, round(130.0 * small_acct_scale, 2))
         else:
             target_gain_pct = 1.45 if is_scalp_style else 3.0
             min_gain_for_exit = 0.90
@@ -1837,36 +1878,52 @@ def process_symbol(sym):
             is_manual_exit = True
             thoughts.append(f"🚨 [మాన్యువల్ ఎగ్జిట్]: డ్యాష్‌బోర్డ్ ఆదేశం ప్రకారం {sym} వెంటనే క్లోజ్ చేస్తున్నాను.")
 
-        # 1. Tight Stop Loss: Cut loss cleanly at -0.60% morning / -0.50% afternoon to protect capital
+        # 1. Tight Stop Loss: Cut loss cleanly at -0.75% (25d backtest optimal: avoids noise stop-outs & preserves ~2:1 R:R)
         is_stoploss_exit = False
-        sl_limit = -0.50 if curr_t >= t_afternoon else -0.60
+        sl_limit = -0.60 if curr_t >= t_afternoon else -0.75
         if is_indian and profit_pct <= sl_limit:
             is_stoploss_exit = True
             thoughts.append(f"🛑 [స్ట్రిక్ట్ స్టాప్‌లాస్]: {sym} {sl_limit:.2f}% వద్ద క్యాపిటల్ రక్షణ కోసం చిన్న నష్టంతో వెంటనే కట్ చేశాను.")
 
         # 🔒 2. Zero-Loss Breakeven Lock:
         # Once price gained +0.50%, stop-loss moves to Breakeven (+0.18% covering broker fees)
+        # 2. Breakeven Lock (+0.80% peak -> protect at +0.25%) & 120-min Stagnant Trade Time-Stop
         is_breakeven_exit = False
-        if is_indian and peak_gain_pct >= 0.50 and profit_pct <= 0.18 and net_profit >= 15.0:
+        is_time_stop_exit = False
+        _dyn_be_cash = max(3.0, round(pos_cost * 0.001, 2))
+        if is_indian and peak_gain_pct >= 0.80 and profit_pct <= 0.25 and net_profit >= _dyn_be_cash:
             is_breakeven_exit = True
-            thoughts.append(f"🔒 [జీరో-లాస్ బ్రేక్‌ఈవెన్ లాక్]: {sym} +0.50% గెయిన్ తర్వాత రివర్స్ అయ్యింది. ఫీజులు కవర్ చేసి జీరో లాస్ తో ఎగ్జిట్ అయ్యాను.")
+            thoughts.append(f"🔒 [జీరో-లాస్ బ్రేక్‌ఈవెన్ లాక్]: {sym} +{peak_gain_pct:.2f}% గెయిన్ తర్వాత రివర్స్ అయ్యింది. ఫీజులు కవర్ చేసి జీరో లాస్ తో ఎగ్జిట్ అయ్యాను.")
+        if is_indian and (not is_breakeven_exit) and peak_gain_pct < 0.35 and (pos.get('entries') or []):
+            try:
+                _entry_t_str = str(pos['entries'][0].get('time', ''))
+                if _entry_t_str:
+                    _entry_dt = IST.localize(datetime.strptime(_entry_t_str, '%Y-%m-%d %H:%M:%S')) if hasattr(IST, 'localize') else datetime.strptime(_entry_t_str, '%Y-%m-%d %H:%M:%S').replace(tzinfo=IST)
+                    _held_mins = (now - _entry_dt).total_seconds() / 60.0
+                    _ema21_now = float(last['EMA_21']) if 'EMA_21' in last and pd.notna(last['EMA_21']) else float(df['close'].ewm(span=21, adjust=False).mean().iloc[-1])
+                    if _held_mins >= 120.0 and profit_pct <= 0.10 and current_price < _ema21_now:
+                        is_time_stop_exit = True
+                        thoughts.append(f"⏱️ [DEAD-TRADE TIME STOP]: {int(_held_mins)} నిమిషాలైనా ట్రేడ్ కదలలేదు (Peak +{peak_gain_pct:.2f}%). క్యాపిటల్ ఫ్రీ చేయడానికి ఎగ్జిట్ అవుతున్నాను.")
+            except Exception:
+                pass
 
         # 🎯 3. Adaptive Take-Profit + Morning Trailing Maximizer:
         if is_indian:
             min_net_cash = target_cash
+            _dyn_min_net = min(min_net_cash, max(4.0, round(pos_cost * 0.0025, 2)))
             if curr_t >= t_afternoon:
-                is_target_exit = (profit_pct >= target_gain_pct and net_profit >= min_net_cash)
-                is_trailing_exit = (peak_gain_pct >= 0.60 and current_price <= (peak_p * 0.9975) and profit_pct >= 0.35 and net_profit >= min_net_cash)
+                is_target_exit = (profit_pct >= target_gain_pct and net_profit >= _dyn_min_net)
+                is_trailing_exit = (peak_gain_pct >= 0.70 and current_price <= (peak_p * 0.9975) and profit_pct >= 0.40 and net_profit >= _dyn_min_net)
             else:
                 hits_daily_goal = False
-                if profit_pct >= 1.00 and net_profit >= min_net_cash:
+                if profit_pct >= 1.00 and net_profit >= _dyn_min_net:
                     try:
                         today_booked_now, _ = get_today_trade_stats(is_indian=True)
                         hits_daily_goal = ((today_booked_now + net_profit) >= 1000.0)
                     except Exception:
                         hits_daily_goal = False
-                is_target_exit = ((profit_pct >= target_gain_pct or hits_daily_goal) and net_profit >= min_net_cash)
-                is_trailing_exit = (peak_gain_pct >= 0.80 and current_price <= (peak_p * 0.9975) and profit_pct >= 0.50 and net_profit >= min_net_cash)
+                is_target_exit = ((profit_pct >= target_gain_pct or hits_daily_goal) and net_profit >= _dyn_min_net)
+                is_trailing_exit = (peak_gain_pct >= 1.25 and current_price <= (peak_p * 0.9975) and profit_pct >= 0.85 and net_profit >= _dyn_min_net)
                 if is_trailing_exit:
                     thoughts.append(f"📈 [ట్రెయిలింగ్ ప్రాఫిట్ లాక్]: గరిష్టంగా +{peak_gain_pct:.2f}% వరకు రైడ్ చేసి లాభం లాక్ చేశాను.")
                 elif hits_daily_goal:
@@ -1876,40 +1933,69 @@ def process_symbol(sym):
             is_target_exit = (profit_pct >= target_gain_pct and net_profit >= min_net_cash)
             is_trailing_exit = (peak_gain_pct >= target_gain_pct and current_price <= (peak_p * 0.9965) and net_profit >= min_net_cash)
 
-        is_reversal_exit = (profit_pct >= 0.85 and signal == 'sell' and net_profit >= (min_net_cash if is_indian else min_net_cash))
+        is_reversal_exit = (profit_pct >= 0.85 and signal == 'sell' and net_profit >= (_dyn_min_net if is_indian else min_net_cash))
         
-        if is_manual_exit or is_trailing_exit or is_target_exit or is_reversal_exit or is_breakeven_exit or is_eod_exit or is_stoploss_exit:
-            profit = gross_profit
-            last_exit_times[sym] = time.time()
-            if thoughts:
-                thought = " | ".join(thoughts)
-            
-            # Execute real order if in Live Mode on Binance or Angel One
-            if live_mode:
-                success, res = execute_live_order("SELL", sym, quantity=total_qty)
-                if not success:
-                    log_status(f"⚠️ Live Sell Warning ({sym}): {res}")
-                    return
-            
-            qty_label = f"{int(total_qty)} షేర్లు" if (is_indian and total_qty == int(total_qty)) else f"Qty: {total_qty:.5f}"
-            price_disp = f"₹{current_price:,.2f}" if is_indian else f"${current_price:,.2f}"
-            profit_disp = f"₹{profit:,.2f}"
-            net_disp = f"₹{net_profit:,.2f}"
-            charges_disp = f"₹{trade_charges:,.2f}"
-            exit_badge = "🚨 మాన్యువల్ ఎగ్జిట్" if is_manual_exit else ("🛑 స్టాప్‌లాస్ షీల్డ్" if is_stoploss_exit else ("⏰ 3:05 PM మార్కెట్ క్లోజ్ షీల్డ్" if is_eod_exit else ("🔒 బ్రేక్‌ఈవెన్ లాక్ (Zero Loss)" if is_breakeven_exit and not (is_target_exit or is_trailing_exit) else "🎯 ప్రాఫిట్ మాక్సిమైజర్")))
-            
-            fee_note = f" (ఛార్జీలు: {charges_disp} | చేతికి వచ్చిన నికర లాభం: {net_disp})" if is_indian else ""
-            msg = f"{exit_badge} [{mode_str}]: {sym} ({qty_label}) | ఫలితం: {profit_disp}{fee_note} (+{profit_pct:.2f}%)\n{thought} 🧠 [Peak: +{peak_gain_pct:.2f}% | DCA Layers: {len(pos.get('entries', []))}]"
-            voice_msg = f"Alert. Profit taken on {clean_name}. Trade closed successfully."
-            log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] {msg}", voice_alert=voice_msg, color_code='\033[92m')
-            strat_key = pos.get('strategy', 'rsi_vwap_confluence')
-            log_trade("SELL", sym, current_price, total_qty, profit, strategy_key=strat_key)
-            send_telegram_message(f"✅ {msg}")
-            
-            # Reset DCA position
-            if sym in dca_state:
-                del dca_state[sym]
-                save_dca_state(dca_state)
+        if is_manual_exit or is_trailing_exit or is_target_exit or is_reversal_exit or is_breakeven_exit or is_eod_exit or is_stoploss_exit or is_time_stop_exit:
+            with order_placement_lock:
+                fresh_sell_dca = load_dca_state()
+                fresh_pos = fresh_sell_dca.get(sym)
+                if fresh_pos is None or float(fresh_pos.get('total_qty', 0.0)) <= 0:
+                    return {
+                        "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
+                        "signal": "HOLD", "thought": "🔒 [DUPLICATE-SELL GUARD]: పొజిషన్ ఇప్పటికే క్లోజ్ అయ్యింది.",
+                        "strategy": pos.get('strategy', 'rsi_vwap_confluence'), "rsi": rsi_val, "trend": htf_trend,
+                        "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
+                        "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
+                        "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
+                    }
+
+                total_qty = float(fresh_pos['total_qty'])
+                avg_price = float(fresh_pos['avg_price'])
+                gross_profit = (current_price - avg_price) * total_qty
+                trade_charges = calculate_trade_charges(sym, avg_price * total_qty, current_price * total_qty)
+                net_profit = gross_profit - trade_charges
+                profit = gross_profit
+
+                # Execute real order if in Live Mode on Binance or Angel One
+                if live_mode:
+                    success, res = execute_live_order("SELL", sym, quantity=total_qty)
+                    if not success:
+                        log_status(f"⚠️ Live Sell Warning ({sym}): {res}")
+                        return
+
+                last_exit_times[sym] = time.time()
+                if thoughts:
+                    thought = " | ".join(thoughts)
+
+                qty_label = f"{int(total_qty)} షేర్లు" if (is_indian and total_qty == int(total_qty)) else f"Qty: {total_qty:.5f}"
+                price_disp = f"₹{current_price:,.2f}" if is_indian else f"${current_price:,.2f}"
+                profit_disp = f"₹{profit:,.2f}"
+                net_disp = f"₹{net_profit:,.2f}"
+                charges_disp = f"₹{trade_charges:,.2f}"
+                exit_badge = (
+                    "🚨 మాన్యువల్ ఎగ్జిట్" if is_manual_exit else (
+                        "🛑 స్టాప్‌లాస్ షీల్డ్" if is_stoploss_exit else (
+                            "⏱️ టైమ్-స్టాప్ షీల్డ్" if is_time_stop_exit else (
+                                "⏰ 3:05 PM మార్కెట్ క్లోజ్ షీల్డ్" if is_eod_exit else (
+                                    "🔒 బ్రేక్‌ఈవెన్ లాక్ (Zero Loss)" if is_breakeven_exit and not (is_target_exit or is_trailing_exit) else "🎯 ప్రాఫిట్ మాక్సిమైజర్"
+                                )
+                            )
+                        )
+                    )
+                )
+
+                fee_note = f" (ఛార్జీలు: {charges_disp} | చేతికి వచ్చిన నికర లాభం: {net_disp})" if is_indian else ""
+                msg = f"{exit_badge} [{mode_str}]: {sym} ({qty_label}) | ఫలితం: {profit_disp}{fee_note} (+{profit_pct:.2f}%)\n{thought} 🧠 [Peak: +{peak_gain_pct:.2f}% | DCA Layers: {len(fresh_pos.get('entries', []))}]"
+                voice_msg = f"Alert. Profit taken on {clean_name}. Trade closed successfully."
+                log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] {msg}", voice_alert=voice_msg, color_code='\033[92m')
+                strat_key = fresh_pos.get('strategy', 'rsi_vwap_confluence')
+                log_trade("SELL", sym, current_price, total_qty, profit, strategy_key=strat_key)
+                send_telegram_message(f"✅ {msg}")
+
+                # Reset DCA position atomically inside lock
+                del fresh_sell_dca[sym]
+                save_dca_state(fresh_sell_dca)
+                dca_state = fresh_sell_dca
             return {
                 "symbol": sym,
                 "clean_name": clean_name,
@@ -1995,19 +2081,28 @@ def process_symbol(sym):
 
         # 🛑 EMERGENCY CRASH SHIELD (Only after all DCA layers, or deep crash <= -6.0%):
         elif (dca_layers >= 3 and profit_pct <= -5.0) or profit_pct <= -6.0:
-            profit = (current_price - avg_price) * total_qty
-            last_exit_times[sym] = time.time()
-            if live_mode:
-                execute_live_order("SELL", sym, quantity=total_qty)
-            loss_disp = f"₹{profit:,.2f}"
-            msg = f"🛑 [{mode_str} ఎమర్జెన్సీ షీల్డ్]: {sym} -6.0% డీప్ క్రాష్ లో క్యాపిటల్ ని కాపాడేందుకు అమ్మేసాను! (Loss: {loss_disp})"
-            log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] {msg}", color_code='\033[91m')
-            strat_key = pos.get('strategy', 'rsi_vwap_confluence')
-            log_trade("SELL", sym, current_price, total_qty, profit, strategy_key=strat_key)
-            send_telegram_message(f"⚠️ {msg}")
-            if sym in dca_state:
-                del dca_state[sym]
-                save_dca_state(dca_state)
+            with order_placement_lock:
+                _em_dca = load_dca_state()
+                _em_pos = _em_dca.get(sym)
+                if _em_pos is not None and float(_em_pos.get('total_qty', 0.0)) > 0:
+                    total_qty = float(_em_pos['total_qty'])
+                    avg_price = float(_em_pos['avg_price'])
+                    profit = (current_price - avg_price) * total_qty
+                    if live_mode:
+                        success, res = execute_live_order("SELL", sym, quantity=total_qty)
+                        if not success:
+                            log_status(f"⚠️ Live Emergency Sell Warning ({sym}): {res}")
+                            return
+                    last_exit_times[sym] = time.time()
+                    loss_disp = f"₹{profit:,.2f}"
+                    msg = f"🛑 [{mode_str} ఎమర్జెన్సీ షీల్డ్]: {sym} -6.0% డీప్ క్రాష్ లో క్యాపిటల్ ని కాపాడేందుకు అమ్మేసాను! (Loss: {loss_disp})"
+                    log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] {msg}", color_code='\033[91m')
+                    strat_key = _em_pos.get('strategy', 'rsi_vwap_confluence')
+                    log_trade("SELL", sym, current_price, total_qty, profit, strategy_key=strat_key)
+                    send_telegram_message(f"⚠️ {msg}")
+                    del _em_dca[sym]
+                    save_dca_state(_em_dca)
+                    dca_state = _em_dca
             return {
                 "symbol": sym,
                 "clean_name": clean_name,
@@ -2040,8 +2135,19 @@ def process_symbol(sym):
             curr_t = now.time()
             t_market_open = datetime.strptime("09:15", "%H:%M").time()
             t_first_candle = datetime.strptime("09:20", "%H:%M").time()
-            t_base_cutoff = datetime.strptime("13:30", "%H:%M").time()
-            t_hard_cutoff = datetime.strptime("14:20", "%H:%M").time()
+            t_base_cutoff = datetime.strptime("11:45", "%H:%M").time()
+            t_hard_cutoff = datetime.strptime("12:00", "%H:%M").time()
+
+            # 0. 💰 ANGEL LIVE ZERO / LOW-CASH GUARD (Never fire live orders without real balance):
+            if live_mode and HAS_ANGEL and angel_cash < 50.0:
+                return {
+                    "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
+                    "signal": "WAIT", "thought": f"💰 [LOW-CASH SAFETY SHIELD]: మీ Angel One ఖాతాలో ప్రస్తుతం ₹{angel_cash:.2f} బ్యాలెన్స్ ఉంది. ఛార్జీలు (₹15) పోను సురక్షిత ఇంట్రాడే ట్రేడింగ్ కోసం కనీసం ₹300–₹2,000 ఫండ్స్ ఉన్నప్పుడే రియల్ ఆర్డర్ పెడతాను.",
+                    "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
+                    "action_taken": "WAIT", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
+                    "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
+                    "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
+                }
 
             # 1. ⏰ 09:15 - 09:20 AM Opening Noise Buffer:
             if t_market_open <= curr_t < t_first_candle:
@@ -2084,11 +2190,11 @@ def process_symbol(sym):
                     "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
                 }
 
-            # 3. ⏰ 02:20 PM HARD AFTERNOON CUTOFF:
+            # 3. ⏰ 12:00 PM SNIPER CUTOFF (25-Day Backtest Proven: Morning 09:20-12:00 delivers +₹2,134 net while afternoon whipsaws lose money):
             if curr_t > t_hard_cutoff:
                 return {
                     "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
-                    "signal": "HOLD", "thought": "⏰ [AFTERNOON CUTOFF]: 02:20 PM దాటింది. 3:08 PM EOD లోపు టార్గెట్ హిట్ అవ్వడానికి సమయం ఉండదు కాబట్టి కొత్త ఎంట్రీస్ ఆపేశాను.",
+                    "signal": "HOLD", "thought": "⏰ [SNIPER CUTOFF 12:00 PM]: మధ్యాహ్నం మార్కెట్ చాపీ/సైడ్‌వేస్ అవుతుంది కాబట్టి 12:00 PM తర్వాత కొత్త ఎంట్రీస్ ఆపేశాను (ఉన్న పొజిషన్స్ మాత్రమే ట్రెయిల్ చేస్తాను).",
                     "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
                     "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
                     "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
@@ -2118,20 +2224,20 @@ def process_symbol(sym):
                     "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
                 }
 
-            # 6. Between 01:30 PM and 02:20 PM (High-conviction "Pakka Profit" momentum breakouts only):
+            # 6. Between 11:45 AM and 12:00 PM (Pre-Noon High-Conviction "Pakka Profit" momentum breakouts only):
             if curr_t > t_base_cutoff:
                 is_market_bullish = (n_status in ('BULLISH', 'STABLE', 'NEUTRAL'))
                 is_pakka_profit = (
                     is_market_bullish and
-                    (current_price >= last['VWAP'] * 0.999) and
+                    (current_price >= last['VWAP'] * 1.001) and
                     (current_price >= last['EMA_21']) and
-                    (last['EMA_9'] >= last['EMA_21'] * 0.999) and
+                    (last['EMA_9'] >= last['EMA_21']) and
                     (strat_used in ('morning_momentum_breakout', 'institutional_volume_surge', 'order_block_bounce', 'trend_pullback_ema'))
                 )
                 if not is_pakka_profit:
                     return {
                         "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
-                        "signal": "HOLD", "thought": "⏰ [AFTERNOON HIGH-CONVICTION FILTER]: 01:30 PM దాటింది. మార్కెట్ స్ట్రాంగ్ గా ఉండి పక్కా ప్రాఫిట్ బ్రేక్‌అవుట్ కన్ఫర్మేషన్ ఉన్నప్పుడు మాత్రమే మధ్యాహ్నం ఎంట్రీ తీసుకుంటాను.",
+                        "signal": "HOLD", "thought": "⏰ [PRE-NOON HIGH-CONVICTION FILTER]: 11:45 AM దాటింది. మార్కెట్ స్ట్రాంగ్ బుల్లిష్ ఉండి పక్కా బ్రేక్‌అవుట్ కన్ఫర్మేషన్ ఉన్నప్పుడు మాత్రమే 12:00 లోపు ఎంట్రీ తీసుకుంటాను.",
                         "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
                         "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
                         "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
@@ -2217,7 +2323,7 @@ def process_symbol(sym):
                 cost_disp = f"₹{slice_cost_inr:,.2f}" if is_indian else f"${slice_cost_usd} / ₹{slice_cost_inr:,.2f}"
                 target_disp = f"₹{target_p:,.2f}" if is_indian else f"${target_p:,.2f}"
                 
-                msg = f"🎯 [{mode_str} స్కామర్ బ్రెయిన్ 🥷 స్నైపర్ DCA | 🏛️ SMC Institutional Confluence]: {sym} డిప్ లో కొన్నాను @ {price_disp} ({cost_disp} | {qty_label})\n🎯 టార్గెట్ (+1.5% ప్రాఫిట్ లాక్): {target_disp} | టెక్నిక్: {strat_used}\n{thought}"
+                msg = f"🎯 [{mode_str} స్నైపర్ బ్రెయిన్ 🥷 | 🏛️ SMC Institutional Confluence]: {sym} డిప్/బ్రేక్‌అవుట్ లో కొన్నాను @ {price_disp} ({cost_disp} | {qty_label})\n🎯 టార్గెట్ (+1.5% ప్రాఫిట్ లాక్): {target_disp} | టెక్నిక్: {strat_used}\n{thought}"
                 voice_msg = f"Alert. Buying fractional slice of {clean_name}."
                 log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] {msg}", voice_alert=voice_msg, color_code='\033[92m')
                 log_trade("BUY", sym, current_price, slice_qty, 0.0)

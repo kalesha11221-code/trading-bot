@@ -23,7 +23,7 @@ class AngelOneEngine:
         self.session_data = None
         self.last_login_time = 0
         self.last_login_attempt = 0
-        self.cached_cash = 300.0
+        self.cached_cash = None
         self.last_cash_time = 0
         self._lock = threading.Lock()
         self._api_throttle_lock = threading.Lock()
@@ -156,20 +156,20 @@ class AngelOneEngine:
 
     def get_available_cash(self, force_refresh=False):
         # 1. Fast Cache Path (Return cached cash if fetched within 60 seconds)
-        if not force_refresh and (time.time() - self.last_cash_time < 60) and self.cached_cash > 0:
+        if not force_refresh and (time.time() - self.last_cash_time < 60) and self.cached_cash is not None:
             return self.cached_cash
 
         # Throttle repeated calls even on failure to avoid rate limit loops
         if not force_refresh and (time.time() - self.last_cash_time < 30):
-            return self.cached_cash if self.cached_cash > 0 else 50000.0
+            return self.cached_cash if self.cached_cash is not None else 0.0
 
         if not self.ensure_session():
             self.last_cash_time = time.time()
-            return self.cached_cash if self.cached_cash > 0 else 50000.0
+            return self.cached_cash if self.cached_cash is not None else 0.0
 
         with self._lock:
             # Re-check cache inside lock
-            if not force_refresh and (time.time() - self.last_cash_time < 60) and self.cached_cash > 0:
+            if not force_refresh and (time.time() - self.last_cash_time < 60) and self.cached_cash is not None:
                 return self.cached_cash
 
             self.last_cash_time = time.time()  # Recorded immediately to prevent runaway spam
@@ -192,10 +192,10 @@ class AngelOneEngine:
                         rms = self.smart_api.rmsLimit()
 
                 if rms and isinstance(rms, dict) and rms.get('status') and 'data' in rms:
-                    cash_val = float(rms['data'].get('availablecash', 0.0))
-                    if cash_val > 0:
-                        self.cached_cash = cash_val
-                        return self.cached_cash
+                    cash_val = float(rms['data'].get('availablecash', 0.0) or 0.0)
+                    # Record exact RMS cash even when 0.0000 so live trading fails closed cleanly
+                    self.cached_cash = max(0.0, cash_val)
+                    return self.cached_cash
             except Exception as e:
                 err_str = str(e).lower()
                 if 'invalid token' in err_str or 'ag8001' in err_str:
@@ -204,7 +204,7 @@ class AngelOneEngine:
                         self.ensure_session(force=True)
                     except Exception:
                         pass
-        return self.cached_cash if self.cached_cash > 0 else 50000.0
+        return self.cached_cash if self.cached_cash is not None else 0.0
 
     def execute_order(self, action, nse_symbol, quantity, product_type="INTRADAY"):
         """
