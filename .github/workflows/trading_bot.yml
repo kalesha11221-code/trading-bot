@@ -1,0 +1,56 @@
+name: GitHub Cloud Trading Bot (NSE Market Hours + Manual)
+
+on:
+  schedule:
+    # Shift 1: 08:25 AM IST (02:55 UTC) Mon-Fri — Pre-Market Warmup + Morning/Noon Sniper
+    - cron: '55 2 * * 1-5'
+    # Shift 2: 12:35 PM IST (07:05 UTC) Mon-Fri — Trailing Management + 3:15 PM EOD Square-Off
+    - cron: '05 7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'How many minutes to run the bot (max 330)'
+        required: true
+        default: '60'
+        type: string
+
+concurrency:
+  group: trading-bot-${{ github.event.schedule || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  run-trading-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout Latest Bot Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Determine Shift Parameters
+        id: shift
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "args=--max-minutes ${{ github.event.inputs.duration_minutes }}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event.schedule }}" = "05 7 * * 1-5" ]; then
+            echo "args=--max-minutes 195 --market-close-stop" >> $GITHUB_OUTPUT
+          else
+            echo "args=--max-minutes 270" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run AI Trading Bot
+        run: python3 -u github_runner.py ${{ steps.shift.outputs.args }}
