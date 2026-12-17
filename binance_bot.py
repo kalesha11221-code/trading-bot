@@ -190,7 +190,7 @@ SYMBOL_ALIASES = {
 
 symbols_to_trade = CRYPTO_SYMBOLS
 
-# 🎯 స్కామర్ బ్రెయిన్ 🥷 (Assassin Sniper) Portfolio & Risk Guards
+# 🎯 స్నైపర్ బ్రెయిన్ 🥷 (Assassin Sniper) Portfolio & Risk Guards
 MAX_ACTIVE_POSITIONS = 3
 MAX_PORTFOLIO_CAPITAL = 10000.0
 COOLDOWN_SECONDS = 300  # 5-minute cooldown after closing trade on a symbol
@@ -1336,7 +1336,7 @@ def generate_signal(df, sym):
         req_buy_score = 5.0
         max_sell_score = 3.5
         htf_ok = (htf_status != 'BEARISH') or is_dip_bounce or is_momentum_breakout or (last['RSI'] <= 45)
-        mode_tag = "స్కామర్ బ్రెయిన్ 🥷 (10k Mission: ₹1,000 Daily Sniper)"
+        mode_tag = "స్నైపర్ బ్రెయిన్ 🥷 (10k Mission: ₹1,000 Daily Sniper)"
 
         # 🚫 Don't disturb proven winning setups with rigid blanket blocks:
         is_proven_winner = is_momentum_breakout or is_dip_bounce or is_orb_breakout
@@ -1352,19 +1352,19 @@ def generate_signal(df, sym):
         req_buy_score = 3.5
         max_sell_score = 4.5
         htf_ok = (htf_status != 'BEARISH') or (last['RSI'] <= 55) or is_whale_pump
-        mode_tag = "స్కామర్ బ్రెయిన్ 🥷 (Scalper Extreme)"
+        mode_tag = "స్నైపర్ బ్రెయిన్ 🥷 (Scalper Extreme)"
     elif is_conservative:
         min_pillars = 3
         req_buy_score = 7.0
         max_sell_score = 1.5
         htf_ok = (htf_status != 'BEARISH') or extreme_capitulation
-        mode_tag = "స్కామర్ బ్రెయిన్ 🥷 (Safe Sniper)"
+        mode_tag = "స్నైపర్ బ్రెయిన్ 🥷 (Safe Sniper)"
     else: # Balanced / Moderate
         min_pillars = 2
         req_buy_score = 5.0
         max_sell_score = 3.0
         htf_ok = (htf_status != 'BEARISH') or extreme_capitulation
-        mode_tag = "స్కామర్ బ్రెయిన్ 🥷 (Balanced Swing)"
+        mode_tag = "స్నైపర్ బ్రెయిన్ 🥷 (Balanced Swing)"
 
     # BUY REQUIREMENT:
     if is_indian:
@@ -1376,6 +1376,8 @@ def generate_signal(df, sym):
             or (_st_m.get('trades', 0) >= 3 and _st_m.get('win_rate', 50.0) < 35.0 and _st_m.get('profit', 0.0) < 0)
             or (_st_m.get('trades', 0) >= 2 and _st_m.get('win_rate', 50.0) == 0.0 and _st_m.get('profit', 0.0) <= -300.0)
         )
+        _live_tv_m = _get_cached_state('live_tv_consensus', {}, ttl=300.0) or {}
+        _tv_sell_blocked = (_live_tv_m.get(_c_key, {}).get('boost', 0) <= -20)
         _n_day_ret = float(nifty_regime_cache.get('day_ret', 0.0) or 0.0)
         _day_open_p = float(today_df['open'].iloc[0]) if len(today_df) > 0 and float(today_df['open'].iloc[0]) > 0 else float(last['open'])
         _day_chg_pct = ((float(last['close']) - _day_open_p) / _day_open_p) * 100.0 if _day_open_p > 0 else 0.0
@@ -1394,6 +1396,7 @@ def generate_signal(df, sym):
         high_conviction_confluence = (confluence_pillars >= 3) and (buy_score >= 7.5) and (sell_score <= 2.0) and (htf_status == 'BULLISH') and volume_strong and (last['RSI'] <= 65.0)
         buy_triggered = (
             (not _is_quar)
+            and (not _tv_sell_blocked)
             and early_session_ok
             and bear_nifty_ok
             and htf_aligned_ok
@@ -2072,7 +2075,7 @@ def process_symbol(sym):
                 avg_disp = f"₹{pos['avg_price']:,.2f}" if is_indian else f"${pos['avg_price']:,.2f}"
                 target_disp = f"₹{pos['target_sell_price']:,.2f}" if is_indian else f"${pos['target_sell_price']:,.2f}"
                 
-                msg = f"🎯 [{mode_str} స్కామర్ బ్రెయిన్ 🥷 DCA Layer {layer}/3 | 🏛️ SMC OrderBlock]: {sym} @ {price_disp} ({qty_label})\nకొత్త సగటు ధర: {avg_disp} | టార్గెట్ (+1.0% క్విక్ ప్రాఫిట్): {target_disp}\n{thought}"
+                msg = f"🎯 [{mode_str} స్నైపర్ బ్రెయిన్ 🥷 DCA Layer {layer}/3 | 🏛️ SMC OrderBlock]: {sym} @ {price_disp} ({qty_label})\nకొత్త సగటు ధర: {avg_disp} | టార్గెట్ (+1.0% క్విక్ ప్రాఫిట్): {target_disp}\n{thought}"
                 voice_msg = f"Alert. Averaging down on {clean_name}."
                 log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] {msg}", voice_alert=voice_msg, color_code='\033[96m')
                 log_trade("BUY", sym, current_price, slice_qty, 0.0)
@@ -2145,6 +2148,22 @@ def process_symbol(sym):
                     "signal": "WAIT", "thought": f"💰 [LOW-CASH SAFETY SHIELD]: మీ Angel One ఖాతాలో ప్రస్తుతం ₹{angel_cash:.2f} బ్యాలెన్స్ ఉంది. ఛార్జీలు (₹15) పోను సురక్షిత ఇంట్రాడే ట్రేడింగ్ కోసం కనీసం ₹300–₹2,000 ఫండ్స్ ఉన్నప్పుడే రియల్ ఆర్డర్ పెడతాను.",
                     "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
                     "action_taken": "WAIT", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
+                    "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
+                    "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
+                }
+
+            # 0b. 🎯 STRICT GOLDEN PICKS LOCK (Buy ONLY from Battle Plan Golden Picks — block outside/weak stocks):
+            _bp_gold = _get_cached_state('morning_battle_plan', {}, ttl=300.0) or _get_cached_state('overnight_research', {}, ttl=300.0) or {}
+            _strict_top3 = bool((_get_bot_settings() or {}).get('strict_top3_only', False))
+            _top3_syms = [p.get('symbol') for p in (_bp_gold.get('top_3_picks') or []) if isinstance(p, dict) and p.get('symbol')]
+            _allowed_gold = _top3_syms if _strict_top3 else (_bp_gold.get('golden_pick_symbols') or _top3_syms)
+            if _allowed_gold and sym not in _allowed_gold:
+                _gold_lbls = ", ".join([s.replace('.NS', '').replace('.BO', '') for s in _allowed_gold[:6]])
+                return {
+                    "symbol": sym, "clean_name": clean_name, "price": round(current_price, 2),
+                    "signal": "HOLD", "thought": f"🎯 [GOLDEN PICKS LOCK]: నేటి AI గోల్డెన్ పిక్స్ ({_gold_lbls}) లో మాత్రమే ట్రేడ్ చేస్తాను. {clean_name} గోల్డెన్ పిక్స్ లో లేనందున సేఫ్ గా స్కిప్ చేశాను.",
+                    "strategy": strat_used, "rsi": round(rsi_val, 1), "trend": htf_status,
+                    "action_taken": "HOLD", "has_position": False, "pnl_pct": 0.0, "avg_price": 0.0,
                     "total_qty": 0.0, "target_price": 0.0, "peak_price": 0.0, "invested": 0.0,
                     "dca_layer": 0, "timestamp": get_ist_now().strftime('%H:%M:%S IST'), "is_indian": is_indian
                 }
@@ -2363,13 +2382,31 @@ def get_scan_executor():
         _persistent_scan_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="StockScanner")
     return _persistent_scan_executor
 
-def run_bot_loop():
+def release_leader_lease():
+    """Release distributed MongoDB leader lease cleanly on graceful worker shutdown."""
+    try:
+        curr_db = db_helper.get_mongo_db()
+        if curr_db is not None:
+            curr_db["bot_leader_lease"].delete_one({"_id": "leader", "owner": _INSTANCE_ID})
+    except Exception:
+        pass
+
+
+def run_bot_loop(stop_event=None):
     global _bot_loop_active
     with _bot_loop_lock:
         if _bot_loop_active:
             print("Bot loop is already running in this process.")
             return
         _bot_loop_active = True
+    try:
+        _run_bot_loop_inner(stop_event=stop_event)
+    finally:
+        _bot_loop_active = False
+        release_leader_lease()
+
+
+def _run_bot_loop_inner(stop_event=None):
     log_status(f"[{get_ist_now().strftime('%H:%M:%S IST')}] 🔥 Advanced AI Trading Robot is now ONLINE!", voice_alert="Advanced AI Robot is now online.", color_code="[95m")
     send_telegram_message("🤖 AI మల్టిపుల్ ట్రేడింగ్ బాట్ ఆన్ అయ్యింది!")
     # Restore complete spot trade history from MongoDB Cloud so restarts never lose history
@@ -2379,13 +2416,16 @@ def run_bot_loop():
         pass
     loop_count = 0
     was_standby = False
-    while True:
+    while not (stop_event and stop_event.is_set()):
         try:
             if not acquire_or_renew_leader_lease(ttl_seconds=45):
                 if not was_standby:
                     print(f"[{get_ist_now().strftime('%H:%M:%S IST')}] ⏸️ Standby mode: Another cloud worker holds leader lease ({_INSTANCE_ID}).", flush=True)
                     was_standby = True
-                time.sleep(15)
+                if stop_event:
+                    stop_event.wait(15)
+                else:
+                    time.sleep(15)
                 continue
             was_standby = False
             loop_count += 1
@@ -2410,7 +2450,7 @@ def run_bot_loop():
                     today_str = now_dt.strftime("%Y-%m-%d")
                     curr_t = now_dt.time()
                     m_open = datetime.strptime("09:15", "%H:%M").time()
-                    needs_prep = (not bp) or (bp.get('date') != today_str)
+                    needs_prep = (not bp) or (bp.get('date') != today_str) or ('golden_pick_symbols' not in bp)
                     is_pre_market = (datetime.strptime("08:30", "%H:%M").time() <= curr_t < m_open)
                     if needs_prep or (is_pre_market and (loop_count % 60 == 0)):
                         log_status(f"[{now_dt.strftime('%H:%M:%S IST')}] 🧠 AI Self-Preparing Profit Brain: Running Pre-Market Warmup & Win-Rate Calibration...")
@@ -2590,8 +2630,11 @@ def run_bot_loop():
                 })
             except Exception:
                 pass
-            
-        time.sleep(10) # 10 seconds scan in Extreme mode
+
+        if stop_event:
+            stop_event.wait(10)
+        else:
+            time.sleep(10) # 10 seconds scan in Extreme mode
 
 if __name__ == "__main__":
     run_bot_loop()

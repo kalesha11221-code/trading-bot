@@ -431,19 +431,39 @@ def _get_today_nse_fut_stats():
 # ══════════════════════════════════════════════════════════════
 # 🚀 24/7 DUAL-MARKET AI FUTURES EXECUTION LOOP
 # ══════════════════════════════════════════════════════════════
-def run_futures_bot():
+def release_fo_leader_lease():
+    """Release distributed MongoDB futures leader lease on graceful shutdown."""
+    try:
+        curr_db = db_helper.get_mongo_db()
+        if curr_db is not None:
+            curr_db["bot_leader_lease"].delete_one({"_id": "futures_leader", "owner": _FO_INSTANCE_ID})
+    except Exception:
+        pass
+
+
+def run_futures_bot(stop_event=None):
+    try:
+        _run_futures_bot_inner(stop_event=stop_event)
+    finally:
+        release_fo_leader_lease()
+
+
+def _run_futures_bot_inner(stop_event=None):
     init_files()
     cooldown_dict = {}
     was_standby = False
     print("🚀 Dual-Market AI Futures Engine ONLINE (Positive 2:1 R:R + ADX + HTF + Leader Lock)", flush=True)
 
-    while True:
+    while not (stop_event and stop_event.is_set()):
         try:
             if not acquire_or_renew_fo_leader_lease(ttl_seconds=45):
                 if not was_standby:
                     print(f"⏸️ Futures Standby: another cloud worker holds lease ({_FO_INSTANCE_ID}).", flush=True)
                     was_standby = True
-                time.sleep(15)
+                if stop_event:
+                    stop_event.wait(15)
+                else:
+                    time.sleep(15)
                 continue
             was_standby = False
 
@@ -575,11 +595,17 @@ def run_futures_bot():
                     print(f"[{get_ist_now().strftime('%H:%M:%S IST')}] 🏛️ AI FUTURES ({f_mode}): {signal} {sym} @ {curr_mark}{current_price:.2f} | {thesis}", flush=True)
                     time.sleep(1)
 
-            time.sleep(15)
+            if stop_event:
+                stop_event.wait(15)
+            else:
+                time.sleep(15)
 
         except Exception as e:
             print(f"Futures Bot Loop Exception: {e}", flush=True)
-            time.sleep(10)
+            if stop_event:
+                stop_event.wait(10)
+            else:
+                time.sleep(10)
 
 
 if __name__ == "__main__":

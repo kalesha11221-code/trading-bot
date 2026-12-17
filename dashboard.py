@@ -2593,8 +2593,34 @@ with tab_mind:
                     with st.expander(f"🔍 {sym_c} AI థీసిస్ & కారణాలు", expanded=False):
                         st.write(thesis_p)
 
+        # Active Golden Picks Trade-Lock Strip + 1-Click Strict Top-3 Toggle
+        gold_all = on_res.get('golden_picks') or top_picks or []
+        cur_bot_cfg = db_helper.get_state('bot_settings', {}) or {}
+        if not isinstance(cur_bot_cfg, dict):
+            cur_bot_cfg = {}
+        strict_top3_cur = bool(cur_bot_cfg.get('strict_top3_only', False))
+        active_gold_slice = top_picks if (strict_top3_cur and top_picks) else gold_all
+        gold_names_disp = ", ".join([f"#{idx+1} {g.get('clean_name', '')} ({g.get('score', 0)})" for idx, g in enumerate(active_gold_slice)])
+
+        st.info(f"🔒 **Golden Picks Trade-Lock యాక్టివ్:** బాట్ కేవలం ఈ ఆమోదించబడిన గోల్డెన్ పిక్స్ లో మాత్రమే BUY ఆర్డర్లు పెడుతుంది → **{gold_names_disp}**")
+        new_strict_top3 = st.checkbox(
+            "🎯 కేవలం Top 3 గోల్డెన్ పిక్స్ (#1–#3) లోనే ట్రేడ్ చేయండి (Strict Top-3 Sniper Mode | Off = Top Golden Watchlist)",
+            value=strict_top3_cur,
+            key="chk_strict_top3_golden"
+        )
+        if new_strict_top3 != strict_top3_cur:
+            cur_bot_cfg['strict_top3_only'] = bool(new_strict_top3)
+            db_helper.save_state('bot_settings', cur_bot_cfg)
+            try:
+                with open('settings.json', 'w', encoding='utf-8') as f_cfg:
+                    json.dump(cur_bot_cfg, f_cfg, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
+            st.toast("✅ Golden Picks Mode అప్‌డేట్ అయ్యింది!", icon="🎯")
+            st.rerun()
+
         # Ranked Table for all 25 stocks
-        ranked_all = on_res.get('ranked_stocks', [])
+        ranked_all = on_res.get('ranked_stocks', on_res.get('all_ranked_stocks', []))
         if ranked_all:
             with st.expander(f"📋 మొత్తం {len(ranked_all)} NSE స్టాక్స్ పూర్తి ఆడిట్ ర్యాంకింగ్ టేబుల్ (Click to inspect all)", expanded=False):
                 r_rows = []
