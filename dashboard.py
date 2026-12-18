@@ -234,6 +234,97 @@ import numpy as np
 import plotly.graph_objects as go
 import urllib.request
 
+def _parse_num_val(val):
+    s = str(val if val is not None else "0").replace("₹", "").replace("$", "").replace(",", "").strip()
+    if s in ("", "-", "nan", "None"):
+        return 0.0
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+def _fmt_trade_price(val, curr_symbol="₹"):
+    if val <= 0:
+        return "-"
+    return f"{curr_symbol}{val:,.4f}" if val < 1 else f"{curr_symbol}{val:,.2f}"
+
+def _attach_buy_sell_prices(df_in):
+    """Enriches chronological spot/equity trade rows with matched Buy Price, Sell Price, and Return %."""
+    if df_in is None or df_in.empty or 'Symbol' not in df_in.columns or 'Action' not in df_in.columns:
+        return pd.DataFrame()
+    work = df_in.copy()
+    if 'Time' in work.columns:
+        work = work.sort_values('Time', ascending=True).reset_index(drop=True)
+    open_lots = {}
+    buy_prices = []
+    sell_prices = []
+    ret_pcts = []
+    for _, r in work.iterrows():
+        sym = str(r.get('Symbol', ''))
+        act = str(r.get('Action', '')).upper().strip()
+        pr = _parse_num_val(r.get('Price', 0))
+        sh = _parse_num_val(r.get('Shares', 0))
+        prof = _parse_num_val(r.get('Profit', 0))
+        pool = open_lots.setdefault(sym, {"qty": 0.0, "cost": 0.0})
+        if act == 'BUY':
+            if sh > 0 and pr > 0:
+                pool["qty"] += sh
+                pool["cost"] += pr * sh
+            buy_prices.append(pr)
+            sell_prices.append(0.0)
+            ret_pcts.append(None)
+        elif act == 'SELL':
+            avg_buy = 0.0
+            # Exact bot-logged round-trip math takes priority so orphaned old BUYs never distort Buy Price
+            if sh > 0 and pr > 0 and prof != 0.0:
+                inferred = pr - (prof / sh)
+                if inferred > 0:
+                    avg_buy = inferred
+            elif pool["qty"] > 0 and pool["cost"] > 0:
+                avg_buy = pool["cost"] / pool["qty"]
+            if pool["qty"] > 0:
+                if sh >= pool["qty"] * 0.90:
+                    pool["qty"] = 0.0
+                    pool["cost"] = 0.0
+                else:
+                    old_avg = pool["cost"] / pool["qty"]
+                    pool["qty"] = max(0.0, pool["qty"] - sh)
+                    pool["cost"] = max(0.0, pool["qty"] * old_avg)
+            buy_prices.append(avg_buy)
+            sell_prices.append(pr)
+            ret_pcts.append(((pr - avg_buy) / avg_buy * 100.0) if (avg_buy > 0 and pr > 0) else None)
+        else:
+            buy_prices.append(0.0)
+            sell_prices.append(0.0)
+            ret_pcts.append(None)
+    work['_buy_price'] = buy_prices
+    work['_sell_price'] = sell_prices
+    work['_ret_pct'] = ret_pcts
+    return work
+
+def _build_recent_nse_preview(df_nse, limit_rows=8):
+    """Formats latest NSE trades with explicit Buy Price, Sell Price, Return %, and Gross P&L."""
+    matched = _attach_buy_sell_prices(df_nse)
+    if matched.empty:
+        return pd.DataFrame()
+    rows = []
+    for _, r in matched.tail(limit_rows).iloc[::-1].iterrows():
+        act = str(r.get('Action', '')).upper().strip()
+        sh = _parse_num_val(r.get('Shares', 0))
+        prof = _parse_num_val(r.get('Profit', 0))
+        ret_v = r.get('_ret_pct')
+        rows.append({
+            "Time (IST)": r.get('Time', ''),
+            "Symbol": str(r.get('Symbol', '')).replace('.NS', '').replace('.BO', ''),
+            "Action": act,
+            "Buy Price": _fmt_trade_price(float(r.get('_buy_price', 0) or 0), "₹"),
+            "Sell Price": _fmt_trade_price(float(r.get('_sell_price', 0) or 0), "₹"),
+            "Qty": f"{int(sh) if sh == int(sh) else sh}",
+            "Return %": f"{ret_v:+.2f}%" if (act == 'SELL' and ret_v is not None) else "-",
+            "Gross P&L": f"₹{prof:+,.2f}" if act == 'SELL' else "-",
+        })
+    return pd.DataFrame(rows)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 🔥 LIVE BINANCE PRICES FETCHER (cached every 5 seconds)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2284,10 +2375,8 @@ with tab_pos:
                 if not _t1_df.empty and 'Symbol' in _t1_df.columns:
                     _t1_nse = _t1_df[_t1_df['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
                     if not _t1_nse.empty:
-                        if 'Time' in _t1_nse.columns:
-                            _t1_nse = _t1_nse.sort_values('Time', ascending=False)
-                        st.markdown("##### 📋 తాజా NSE ఆర్డర్లు (Latest 8 Executed Trades)")
-                        safe_dataframe(_t1_nse.head(8).reset_index(drop=True), hide_index=True)
+                        st.markdown("##### 📋 తాజా NSE ఆర్డర్లు (Latest 8 Executed Trades — Buy / Sell Prices)")
+                        safe_dataframe(_build_recent_nse_preview(_t1_nse, limit_rows=8), hide_index=True)
             except Exception:
                 pass
         elif futures_positions:
@@ -2385,14 +2474,12 @@ if is_angel_mode and tab_virtual is not None:
             if not _v_hist.empty and 'Symbol' in _v_hist.columns:
                 _v_nse = _v_hist[_v_hist['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
                 if not _v_nse.empty:
-                    if 'Time' in _v_nse.columns:
-                        _v_nse = _v_nse.sort_values('Time', ascending=False)
                     _today_s = get_ist_now().strftime('%Y-%m-%d')
                     _v_today_sells = _v_nse[(_v_nse['Action'].astype(str).str.upper() == 'SELL') & (_v_nse['Time'].astype(str).str.startswith(_today_s))]
-                    _v_today_g = sum(float(str(x).replace('₹', '').replace(',', '').strip() or 0.0) for x in _v_today_sells['Profit']) if not _v_today_sells.empty else 0.0
+                    _v_today_g = sum(_parse_num_val(x) for x in _v_today_sells['Profit']) if not _v_today_sells.empty else 0.0
                     st.markdown("---")
                     st.markdown(f"#### 📜 తాజా వర్చువల్ & NSE ట్రేడ్ హిస్టరీ (ఈ రోజు: `{len(_v_today_sells)} Closed | Gross ₹{_v_today_g:+,.2f}`)")
-                    safe_dataframe(_v_nse.head(12).reset_index(drop=True), hide_index=True)
+                    safe_dataframe(_build_recent_nse_preview(_v_nse, limit_rows=12), hide_index=True)
         except Exception:
             pass
 
@@ -3311,19 +3398,18 @@ with tab_orders:
                     st.metric("⚡ Active Broker Mode", mode_lbl, f"₹{initial_capital:,.0f} (5x MIS)")
 
                 st.markdown("---")
+                df_perf_matched = _attach_buy_sell_prices(df_perf_valid)
                 enriched_spot = []
-                for idx, r in df_perf_valid.iterrows():
-                    try:
-                        pr = float(r.get('Price', 0) or 0)
-                        sh = float(r.get('Shares', 0) or 0)
-                    except Exception:
-                        pr, sh = 0.0, 0.0
+                for idx, r in df_perf_matched.iterrows():
+                    pr = _parse_num_val(r.get('Price', 0))
+                    sh = _parse_num_val(r.get('Shares', 0))
+                    b_pr = float(r.get('_buy_price', 0) or 0)
+                    s_pr = float(r.get('_sell_price', 0) or 0)
+                    ret_v = r.get('_ret_pct')
                     sym = str(r.get('Symbol', '')).replace('.NS', '')
                     val_inr = pr * sh
                     act = str(r.get('Action', '')).upper()
-                    raw_prof = str(r.get('Profit', '0')).replace('₹', '').replace('$', '').replace(',', '').strip()
-                    try: g_prof = float(raw_prof)
-                    except Exception: g_prof = 0.0
+                    g_prof = _parse_num_val(r.get('Profit', 0))
 
                     est_charges = _est_nse_charges(val_inr)
                     net_p = round(g_prof - est_charges, 2) if act == 'SELL' else 0.0
@@ -3332,8 +3418,10 @@ with tab_orders:
                         "Time (IST)": r.get('Time'),
                         "Symbol": sym,
                         "Action": act,
-                        "Price": f"₹{pr:,.2f}",
+                        "Buy Price": _fmt_trade_price(b_pr, "₹"),
+                        "Sell Price": _fmt_trade_price(s_pr, "₹"),
                         "Quantity": f"{int(sh) if sh == int(sh) else sh}",
+                        "Return %": f"{ret_v:+.2f}%" if (act == 'SELL' and ret_v is not None) else "-",
                         "Turnover (5x)": f"₹{val_inr:,.2f}",
                         "Est Charges": f"₹{est_charges:.2f}" if act == 'SELL' else "-",
                         "Gross P&L": f"₹{g_prof:+,.2f}" if act == 'SELL' else "-",
@@ -3377,6 +3465,7 @@ with tab_orders:
 
             if not df_sp_crypto.empty:
                 try:
+                    df_sp_matched = _attach_buy_sell_prices(df_sp_crypto)
                     enriched_spot = []
                     total_spot_fees = 0.0
                     gross_spot_profit = 0.0
@@ -3385,9 +3474,12 @@ with tab_orders:
                     wins = 0
                     losses = 0
                     
-                    for idx, r in df_sp_crypto.iterrows():
-                        pr = float(r.get('Price', 0))
-                        sh = float(r.get('Shares', 0))
+                    for idx, r in df_sp_matched.iterrows():
+                        pr = _parse_num_val(r.get('Price', 0))
+                        sh = _parse_num_val(r.get('Shares', 0))
+                        b_pr = float(r.get('_buy_price', 0) or 0)
+                        s_pr = float(r.get('_sell_price', 0) or 0)
+                        ret_v = r.get('_ret_pct')
                         sym = str(r.get('Symbol', ''))
                         val_usd = pr * sh
                         val_inr = val_usd * USD_TO_INR
@@ -3396,9 +3488,7 @@ with tab_orders:
                         trade_fee_inr = round(val_inr * 0.001, 2)
                         total_spot_fees += trade_fee_inr
                         
-                        raw_prof = str(r.get('Profit', '0')).replace('₹', '').replace('$', '').replace(',', '').strip()
-                        try: g_prof = float(raw_prof)
-                        except: g_prof = 0.0
+                        g_prof = _parse_num_val(r.get('Profit', 0))
                         g_prof_inr = round(g_prof * USD_TO_INR, 2)
                         
                         if act == 'SELL':
@@ -3419,8 +3509,10 @@ with tab_orders:
                             "Time (IST)": r.get('Time'),
                             "Symbol": sym.replace('-USD', ''),
                             "Action": act,
-                            "Price": f"${pr:,.2f}",
+                            "Buy Price": _fmt_trade_price(b_pr, "$"),
+                            "Sell Price": _fmt_trade_price(s_pr, "$"),
                             "Quantity": f"{sh:.4f}",
+                            "Return %": f"{ret_v:+.2f}%" if (act == 'SELL' and ret_v is not None) else "-",
                             "Turnover": f"${val_usd:,.2f} (₹{val_inr:,.0f})",
                             "Fees (0.1%)": f"${trade_fee_usd:.2f}",
                             "Gross Profit": gross_disp if act == 'SELL' else "-",
