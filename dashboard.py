@@ -8,12 +8,12 @@ import db_helper
 import requests
 import streamlit as st
 
-@st.cache_data(ttl=20, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def get_render_state():
     worker_urls = [u for u in [os.getenv("BOT_WORKER_URL", "").strip(), "https://trading-bot-leaw.onrender.com"] if u]
     for url in worker_urls:
         try:
-            resp = requests.get(url, timeout=3.5)
+            resp = requests.get(url, timeout=6.0)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
@@ -37,20 +37,31 @@ RENDER_STATE = get_render_state()
 
 def get_state_smart(collection_name, default_val=None):
     if default_val is None: default_val = {}
-    
-    # 1. Try fetching from the live Render Server first!
+
+    # Prefer MongoDB direct state whenever fresher (especially when GitHub Actions or Render updates directly)
+    mongo_val = db_helper.get_state(collection_name, None)
+    render_val = None
     if RENDER_STATE:
-        if collection_name == "bot_heartbeat" and "heartbeat" in RENDER_STATE:
-            return RENDER_STATE["heartbeat"]
-        if collection_name == "dca_state" and "dca_state" in RENDER_STATE:
-            return RENDER_STATE["dca_state"]
-        if collection_name == "fo_state" and "fo_state" in RENDER_STATE:
-            return RENDER_STATE["fo_state"]
-        if collection_name == "live_scan_status" and "scan_status" in RENDER_STATE:
-            return RENDER_STATE["scan_status"]
-            
-    # 2. Fallback to MongoDB
-    return db_helper.get_state(collection_name, default_val)
+        key_map = {
+            "bot_heartbeat": "heartbeat",
+            "dca_state": "dca_state",
+            "fo_state": "fo_state",
+            "live_scan_status": "scan_status",
+        }
+        r_key = key_map.get(collection_name)
+        if r_key and r_key in RENDER_STATE:
+            render_val = RENDER_STATE[r_key]
+
+    if collection_name == "bot_heartbeat" and isinstance(mongo_val, dict) and isinstance(render_val, dict):
+        m_ping = float(mongo_val.get("last_ping", 0) or 0)
+        r_ping = float(render_val.get("last_ping", 0) or 0)
+        return mongo_val if m_ping >= r_ping else render_val
+
+    if mongo_val is not None:
+        return mongo_val
+    if render_val is not None:
+        return render_val
+    return default_val
 
 import sys
 import time
@@ -170,16 +181,18 @@ def _evaluate_heartbeat(hb):
 
 def get_bot_heartbeat():
     try:
-        # 1. Direct Render status check
-        if RENDER_STATE and "heartbeat" in RENDER_STATE and isinstance(RENDER_STATE["heartbeat"], dict):
-            res = _evaluate_heartbeat(RENDER_STATE["heartbeat"])
+        # Compare Render heartbeat vs fresh MongoDB heartbeat and pick the newest ping
+        cand_list = []
+        if RENDER_STATE and isinstance(RENDER_STATE.get("heartbeat"), dict):
+            cand_list.append(RENDER_STATE["heartbeat"])
+        db_hb = db_helper.get_state('bot_heartbeat', {})
+        if isinstance(db_hb, dict) and db_hb:
+            cand_list.append(db_hb)
+        if cand_list:
+            cand_list.sort(key=lambda x: float(x.get('last_ping', 0) or 0), reverse=True)
+            res = _evaluate_heartbeat(cand_list[0])
             if res:
                 return res
-
-        data = get_state_smart('bot_heartbeat', {})
-        res = _evaluate_heartbeat(data)
-        if res:
-            return res
     except Exception:
         pass
 
@@ -611,6 +624,7 @@ navbar_html = f"""<div class="zk-navbar">
 <span style="background: rgba(41, 98, 255, 0.15); color: #64b5f6; border: 1px solid #2962ff; padding: 3px 10px; border-radius: 6px; font-size: 11px; font-weight: bold;">🌐 24/7 Crypto Spot Active</span>
 {nse_badge}
 {bot_status_badge}
+<span style="background: rgba(255, 255, 255, 0.06); color: #cbd5e1; border: 1px solid #334155; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-family: 'JetBrains Mono', monospace;">🔄 Loop #{loop_num} &bull; Last Ping: {bot_meta.get('timestamp', 'N/A')}</span>
 <span style="color: #9e9e9e; font-size: 12px; font-family: 'JetBrains Mono', monospace;">🕒 {now_time.strftime('%I:%M:%S %p')} IST</span>
 </div>
 </div>"""
@@ -1176,8 +1190,8 @@ with col_r1:
     refresh_mode = st.selectbox(
         "⚡ Sync Mode",
         ["Smooth On-Demand (0 Flickering)", "Auto-Refresh (30s)", "Auto-Refresh (60s)", "Fast (10s)"],
-        index=0,
-        help="Choose 'Smooth On-Demand' to prevent page reloads and flickering. Click Sync whenever you want to update."
+        index=1,
+        help="Auto-refreshes live positions, bot heartbeat, and trade history every 30s."
     )
 with col_r2:
     st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
@@ -1764,8 +1778,8 @@ if is_angel_mode:
         portfolio_value = round(initial_capital + total_profit, 2)
         live_cash = portfolio_value
     else:
-        live_cash = angel_live_cash if angel_live_cash > 0 else 282.42
-        initial_capital = 300.0
+        live_cash = float(angel_live_cash or 0.0)
+        initial_capital = live_cash if live_cash > 0 else float(bot_settings.get('user_capital_inr', 10000.0))
         portfolio_value = round(live_cash, 2)
 
     spot_invested = sum(float(d_info.get('total_cost', 0.0)) for d_info in dca_positions.values())
@@ -2255,12 +2269,25 @@ with tab_pos:
   <div style="font-size: 14px; color: #d1d4dc; line-height: 1.6;">
     మీ <b>₹10,000 క్యాపిటల్ 100% సేఫ్ గా, లిక్విడ్ క్యాష్ రూపంలో ఉంది</b>. శుక్రవారం సాయంత్రం 3:15 PM EOD షీల్డ్ ప్రకారం అన్ని పొజిషన్లు ఆటో-స్క్వేర్ ఆఫ్ అయ్యాయి.<br><br>
     🎯 <b>సోమవారం ఉదయం 09:15 AM</b> కి మార్కెట్ ఓపెన్ అవ్వగానే, AI తన డైలీ <b>₹1,000 ప్రాఫిట్ మిషన్</b> (PNB, GAIL, TATASTEEL మొమెంటమ్ బ్రేక్‌అవుట్స్) ప్రారంభించడానికి సిద్ధంగా ఉంది!<br><br>
-    👉 గతంలో నమోదైన <b>125+ పూర్తి ఆర్డర్లు మరియు లాభనష్టాలు</b> చూడటానికి పైన ఉన్న <b><code>📋 Angel One Orders & Settlement History</code> (Tab 5)</b> క్లిక్ చేయండి.
+    👉 గతంలో నమోదైన <b>పూర్తి ఆర్డర్లు మరియు లాభనష్టాలు</b> చూడటానికి పైన ఉన్న <b><code>📋 Angel One Orders & Settlement History</code> (Tab 6)</b> క్లిక్ చేయండి (లేదా కిందే తాజా ట్రేడ్స్ చూడండి).
   </div>
 </div>
 """, unsafe_allow_html=True)
             else:
-                st.info(f"ℹ️ **No open positions in Angel One currently.**\n\nLive Cash: **₹{available_cash:,.2f}** | Client: **SHAIK KALESHA (AABZ864543)**\n\nThe bot is actively scanning NSE (ITC, TATASTEEL, ONGC, IOC, SUZLON, SBIN, HDFCBANK) and will place a live BUY order as soon as a high-confluence entry triggers.")
+                st.info(f"ℹ️ **No open positions in Angel One currently.**\n\nLive Cash: **₹{available_cash:,.2f}** | Client: **SHAIK KALESHA (AABZ864543)**\n\nThe bot is actively scanning NSE golden picks and will place an order as soon as a high-confluence setup triggers.")
+
+            # Recent NSE Trades Preview right inside Tab 1
+            try:
+                _t1_df = db_helper.get_trade_history_df(is_futures=False)
+                if not _t1_df.empty and 'Symbol' in _t1_df.columns:
+                    _t1_nse = _t1_df[_t1_df['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
+                    if not _t1_nse.empty:
+                        if 'Time' in _t1_nse.columns:
+                            _t1_nse = _t1_nse.sort_values('Time', ascending=False)
+                        st.markdown("##### 📋 తాజా NSE ఆర్డర్లు (Latest 8 Executed Trades)")
+                        safe_dataframe(_t1_nse.head(8).reset_index(drop=True), hide_index=True)
+            except Exception:
+                pass
         elif futures_positions:
             f_names = ", ".join([f"{k} ({v.get('side', 'SHORT')} 5x)" for k, v in futures_positions.items()])
             st.success(f"🚀 **Active Futures Trade Running:** {f_names} with ₹{futures_invested:,.2f} margin! Click the **🚀 Futures (Paper 5x)** tab next door to inspect live entry, target, and ROE.")
@@ -2348,16 +2375,33 @@ if is_angel_mode and tab_virtual is not None:
             </div>
             """, unsafe_allow_html=True)
         else:
-            st.info("ℹ️ **ప్రస్తుతం వర్చువల్ పొజిషన్లు ఏవీ ఓపెన్ లో లేవు.**\n\nAI బాట్ NSE మార్కెట్ లో టాప్ 25 స్టాక్స్ (BEL, IRFC, GAIL, PNB, MOTHERSON, SBIN, etc.) ని నిరంతరం స్కాన్ చేస్తోంది. ఖచ్చితమైన 3/4 పిల్లర్స్ కన్ఫర్మేషన్ రాగానే వర్చువల్ గా బై చేసి ఇక్కడ లైవ్ PnL చూపిస్తుంది.")
+            st.info("ℹ️ **ప్రస్తుతం వర్చువల్ పొజిషన్లు ఏవీ ఓపెన్ లో లేవు.**\n\nAI బాట్ గోల్డెన్ పిక్స్ లిస్ట్ ను స్కాన్ చేస్తోంది. ఖచ్చితమైన ఎంట్రీ రాగానే వర్చువల్ గా బై చేసి ఇక్కడ లైవ్ PnL చూపిస్తుంది.")
+
+        # Recent Virtual/NSE Closed Trades right inside Virtual Trading Tab
+        try:
+            _v_hist = db_helper.get_trade_history_df(is_futures=False)
+            if not _v_hist.empty and 'Symbol' in _v_hist.columns:
+                _v_nse = _v_hist[_v_hist['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
+                if not _v_nse.empty:
+                    if 'Time' in _v_nse.columns:
+                        _v_nse = _v_nse.sort_values('Time', ascending=False)
+                    _today_s = get_ist_now().strftime('%Y-%m-%d')
+                    _v_today_sells = _v_nse[(_v_nse['Action'].astype(str).str.upper() == 'SELL') & (_v_nse['Time'].astype(str).str.startswith(_today_s))]
+                    _v_today_g = sum(float(str(x).replace('₹', '').replace(',', '').strip() or 0.0) for x in _v_today_sells['Profit']) if not _v_today_sells.empty else 0.0
+                    st.markdown("---")
+                    st.markdown(f"#### 📜 తాజా వర్చువల్ & NSE ట్రేడ్ హిస్టరీ (ఈ రోజు: `{len(_v_today_sells)} Closed | Gross ₹{_v_today_g:+,.2f}`)")
+                    safe_dataframe(_v_nse.head(12).reset_index(drop=True), hide_index=True)
+        except Exception:
+            pass
 
         st.markdown("---")
         st.markdown("#### 🛡️ AI Risk Management Verification Rules")
         st.markdown("""
-        * ✅ **Pillar Gate:** కనీసం 3 పిల్లర్లు (Pillars >= 3/4) గ్రీన్ ఉంటేనే ఎంట్రీ.
-        * ✅ **VWAP Gate:** ప్రైస్ ఖచ్చితంగా VWAP పైన ఉంటేనే ఎంట్రీ (ఇన్స్టిట్యూషనల్ బయ్యర్స్ ధృవీకరణ).
-        * ✅ **Stop-Loss Protection:** -1.20% వద్దే స్టాప్‌లాస్ తో కట్ అయిపోవడం (క్యాపిటల్ సేఫ్).
-        * ✅ **Profit Target:** +1.2% నుండి +1.5% వద్దే క్విక్ ప్రాఫిట్ లాక్.
-        * ✅ **Order Lock:** ఒకేసారి ఒకే ఒక్క ట్రేడ్ (మల్టీ-ఆర్డర్ రిజెక్షన్స్ ఉండవు).
+        * ✅ **Golden Picks Only Lock:** కేవలం Battle Plan లో ఆమోదించబడిన గోల్డెన్ పిక్స్ లోనే ఎంట్రీ.
+        * ✅ **VWAP & Nifty Shield:** ప్రైస్ VWAP పైన ఉండి మార్కెట్ సపోర్ట్ చేసినప్పుడే ఎంట్రీ.
+        * ✅ **Stop-Loss Protection (`-0.75%`):** చిన్న నష్టానికే కట్ చేసి క్యాపిటల్ రక్షణ.
+        * ✅ **2:1 Profit Maximizer (`+1.25%+`) & 120m Time-Stop:** లాభాలను రైడ్ చేసి కదలని ట్రేడ్స్ ను క్లోజ్ చేయడం.
+        * ✅ **Concurrent Lock:** ఒకేసారి డబుల్-BUY / డబుల్-SELL రాకుండా కఠిన లాక్.
         """)
 
 # =============================================================
@@ -3037,49 +3081,80 @@ with tab_orders:
         df_perf_valid = pd.DataFrame()
         if not df_perf.empty and 'Symbol' in df_perf.columns:
             df_perf_valid = df_perf[df_perf['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
+            if 'Time' in df_perf_valid.columns:
+                df_perf_valid = df_perf_valid.sort_values('Time', ascending=True)
 
         if not df_perf_valid.empty:
-            # Calculate dynamic performance metrics
+            def _est_nse_charges(val_inr):
+                val_inr = max(1.0, float(val_inr))
+                brok = max(2.5, min(20.0, val_inr * 0.0025)) * 2.0
+                stt = val_inr * 0.00025
+                exch = (val_inr * 2.0) * 0.0000345
+                gst = (brok + exch) * 0.18
+                stamp = val_inr * 0.00003
+                sebi = (val_inr * 2.0) * 0.000001
+                return max(15.00, round(brok + stt + exch + gst + stamp + sebi, 2))
+
+            # Today Summary + All-Time Metrics
+            today_d = get_ist_now().strftime('%Y-%m-%d')
             sells_valid = df_perf_valid[df_perf_valid['Action'].astype(str).str.upper() == 'SELL']
             total_sell_cnt = len(sells_valid)
             tot_gross = 0.0
             tot_net = 0.0
             win_cnt = 0
+            today_sells_cnt = 0
+            today_gross = 0.0
+            today_net = 0.0
+            today_wins = 0
             for idx, r in sells_valid.iterrows():
                 try:
                     p = float(str(r.get('Profit', '0.0')).replace('₹', '').replace(',', '').strip() or 0.0)
+                    pr_s = float(r.get('Price', 0) or 0)
+                    sh_s = float(r.get('Shares', 0) or 0)
+                    c_charge = _est_nse_charges(pr_s * sh_s)
                     tot_gross += p
-                    c_charge = 15.0
                     tot_net += (p - c_charge)
                     if p > 0: win_cnt += 1
-                except: pass
+                    if str(r.get('Time', '')).startswith(today_d):
+                        today_sells_cnt += 1
+                        today_gross += p
+                        today_net += (p - c_charge)
+                        if p > 0: today_wins += 1
+                except Exception:
+                    pass
 
             win_rate_val = round((win_cnt / total_sell_cnt * 100.0), 1) if total_sell_cnt > 0 else 0.0
+            if today_sells_cnt > 0:
+                st.success(f"🎯 **ఈ రోజు ({today_d}) Sniper ఫలితం:** {today_sells_cnt} Closed ({today_wins}/{today_sells_cnt} Wins) | **Gross:** `₹{today_gross:+,.2f}` | **Net (ఛార్జీల తర్వాత):** `₹{today_net:+,.2f}`")
 
             m1, m2, m3, m4 = st.columns(4)
             with m1:
                 st.metric("📦 Total Orders", f"{len(df_perf_valid)} Orders", f"{total_sell_cnt} Closed")
             with m2:
                 p_col = "normal" if tot_gross >= 0 else "inverse"
-                st.metric("💰 Gross Realized P&L", f"₹{tot_gross:+,.2f}", f"₹{tot_net:+,.2f} Net", delta_color=p_col)
+                st.metric("💰 All-Time Gross P&L", f"₹{tot_gross:+,.2f}", f"₹{tot_net:+,.2f} Net", delta_color=p_col)
             with m3:
-                st.metric("🎯 Win Rate", f"{win_rate_val:.1f}%", f"{win_cnt}/{total_sell_cnt} Wins")
+                st.metric("🎯 All-Time Win Rate", f"{win_rate_val:.1f}%", f"{win_cnt}/{total_sell_cnt} Wins")
             with m4:
-                st.metric("⚡ Active Broker Mode", "Angel One Virtual", f"₹{initial_capital:,.0f} (5x MIS)")
+                mode_lbl = "Angel One Virtual" if is_angel_virtual else "Angel One Live"
+                st.metric("⚡ Active Broker Mode", mode_lbl, f"₹{initial_capital:,.0f} (5x MIS)")
 
             st.markdown("---")
             enriched_spot = []
             for idx, r in df_perf_valid.iterrows():
-                pr = float(r.get('Price', 0))
-                sh = float(r.get('Shares', 0))
+                try:
+                    pr = float(r.get('Price', 0) or 0)
+                    sh = float(r.get('Shares', 0) or 0)
+                except Exception:
+                    pr, sh = 0.0, 0.0
                 sym = str(r.get('Symbol', '')).replace('.NS', '')
                 val_inr = pr * sh
                 act = str(r.get('Action', '')).upper()
                 raw_prof = str(r.get('Profit', '0')).replace('₹', '').replace('$', '').replace(',', '').strip()
                 try: g_prof = float(raw_prof)
-                except: g_prof = 0.0
-                
-                est_charges = 11.88 if sym == 'BEL' else 15.00
+                except Exception: g_prof = 0.0
+
+                est_charges = _est_nse_charges(val_inr)
                 net_p = round(g_prof - est_charges, 2) if act == 'SELL' else 0.0
 
                 enriched_spot.append({
@@ -3094,7 +3169,7 @@ with tab_orders:
                     "Net Settlement": f"₹{net_p:+,.2f}" if act == 'SELL' else "-"
                 })
 
-            safe_dataframe(pd.DataFrame(enriched_spot).iloc[::-1], hide_index=True)
+            safe_dataframe(pd.DataFrame(enriched_spot).iloc[::-1].reset_index(drop=True), hide_index=True)
         else:
             st.info("No prior NSE orders recorded yet.")
 

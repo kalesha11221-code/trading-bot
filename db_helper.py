@@ -92,6 +92,7 @@ db = get_mongo_db()
 # 1. BOT STATE PERSISTENCE (dca_state, fo_state, live_scan_status, etc.)
 # ─────────────────────────────────────────────────────────────
 def get_state(collection_name, default_val=None):
+    global _db, _client
     if default_val is None:
         default_val = {}
         
@@ -103,7 +104,9 @@ def get_state(collection_name, default_val=None):
                 return doc["data"]
             return default_val
         except Exception:
-            pass
+            # Force clean reconnect next call instead of keeping a dead pooled socket
+            _db = None
+            _client = None
             
     # Fallback to local file
     file_path = f"{collection_name}.json"
@@ -238,6 +241,7 @@ def get_trade_history_df(is_futures=False):
     time_col = 'Timestamp' if is_futures else 'Time'
     
     # 1. Primary: Fetch authoritative data from MongoDB Cloud
+    global _db, _client
     curr_db = get_mongo_db()
     if curr_db is not None:
         try:
@@ -254,7 +258,8 @@ def get_trade_history_df(is_futures=False):
                     pass
                 return df
         except Exception:
-            pass
+            _db = None
+            _client = None
 
     # 2. Fallback: Read local CSV cache if MongoDB is offline
     if os.path.exists(file_name) and os.path.getsize(file_name) > len(header):
