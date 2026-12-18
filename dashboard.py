@@ -312,14 +312,20 @@ def _build_recent_nse_preview(df_nse, limit_rows=8):
         act = str(r.get('Action', '')).upper().strip()
         sh = _parse_num_val(r.get('Shares', 0))
         prof = _parse_num_val(r.get('Profit', 0))
+        b_pr = float(r.get('_buy_price', 0) or 0)
+        s_pr = float(r.get('_sell_price', 0) or 0)
+        entry_val = (b_pr * sh) if b_pr > 0 else (_parse_num_val(r.get('Price', 0)) * sh)
+        margin_5x = entry_val / 5.0
         ret_v = r.get('_ret_pct')
         rows.append({
             "Time (IST)": r.get('Time', ''),
             "Symbol": str(r.get('Symbol', '')).replace('.NS', '').replace('.BO', ''),
             "Action": act,
-            "Buy Price": _fmt_trade_price(float(r.get('_buy_price', 0) or 0), "₹"),
-            "Sell Price": _fmt_trade_price(float(r.get('_sell_price', 0) or 0), "₹"),
+            "Buy Price": _fmt_trade_price(b_pr, "₹"),
+            "Sell Price": _fmt_trade_price(s_pr, "₹"),
             "Qty": f"{int(sh) if sh == int(sh) else sh}",
+            "Cash Used (Margin)": f"₹{margin_5x:,.2f}" if entry_val > 0 else "-",
+            "Trade Size (5x)": f"₹{entry_val:,.2f}" if entry_val > 0 else "-",
             "Return %": f"{ret_v:+.2f}%" if (act == 'SELL' and ret_v is not None) else "-",
             "Gross P&L": f"₹{prof:+,.2f}" if act == 'SELL' else "-",
         })
@@ -3284,6 +3290,7 @@ with tab_orders:
                         "Entry Price": f"{c_mark}{entry_val:,.2f}",
                         "Exit Price": f"{c_mark}{exit_val:,.2f}" if exit_val > 0 else "-",
                         "Margin": f"₹{margin:,.2f}",
+                        "Trade Size": f"₹{notional:,.2f}",
                         "Fees": f"₹{per_trade_fee:.2f}",
                         "Gross P&L": f"₹{gross_pnl:+.2f}" if act == 'CLOSE' else "-",
                         "Net P&L": f"₹{net_fo_pnl:+.2f}" if act == 'CLOSE' else "-"
@@ -3411,6 +3418,9 @@ with tab_orders:
                     act = str(r.get('Action', '')).upper()
                     g_prof = _parse_num_val(r.get('Profit', 0))
 
+                    entry_val = (b_pr * sh) if b_pr > 0 else val_inr
+                    margin_5x = entry_val / 5.0
+
                     est_charges = _est_nse_charges(val_inr)
                     net_p = round(g_prof - est_charges, 2) if act == 'SELL' else 0.0
 
@@ -3421,8 +3431,9 @@ with tab_orders:
                         "Buy Price": _fmt_trade_price(b_pr, "₹"),
                         "Sell Price": _fmt_trade_price(s_pr, "₹"),
                         "Quantity": f"{int(sh) if sh == int(sh) else sh}",
+                        "Cash Used (Margin)": f"₹{margin_5x:,.2f}" if entry_val > 0 else "-",
+                        "Trade Size (5x)": f"₹{entry_val:,.2f}" if entry_val > 0 else "-",
                         "Return %": f"{ret_v:+.2f}%" if (act == 'SELL' and ret_v is not None) else "-",
-                        "Turnover (5x)": f"₹{val_inr:,.2f}",
                         "Est Charges": f"₹{est_charges:.2f}" if act == 'SELL' else "-",
                         "Gross P&L": f"₹{g_prof:+,.2f}" if act == 'SELL' else "-",
                         "Net Settlement": f"₹{net_p:+,.2f}" if act == 'SELL' else "-"
@@ -3505,6 +3516,8 @@ with tab_orders:
                             
                         gross_disp = f"+${g_prof:,.2f} (₹{g_prof_inr:+,.2f})" if g_prof > 0 else (f"-${abs(g_prof):,.2f} (₹{g_prof_inr:+,.2f})" if g_prof < 0 else "$0.00")
                             
+                        entry_usd = (b_pr * sh) if b_pr > 0 else val_usd
+                        entry_inr = entry_usd * USD_TO_INR
                         enriched_spot.append({
                             "Time (IST)": r.get('Time'),
                             "Symbol": sym.replace('-USD', ''),
@@ -3512,8 +3525,8 @@ with tab_orders:
                             "Buy Price": _fmt_trade_price(b_pr, "$"),
                             "Sell Price": _fmt_trade_price(s_pr, "$"),
                             "Quantity": f"{sh:.4f}",
+                            "Trade Money": f"${entry_usd:,.2f} (₹{entry_inr:,.0f})",
                             "Return %": f"{ret_v:+.2f}%" if (act == 'SELL' and ret_v is not None) else "-",
-                            "Turnover": f"${val_usd:,.2f} (₹{val_inr:,.0f})",
                             "Fees (0.1%)": f"${trade_fee_usd:.2f}",
                             "Gross Profit": gross_disp if act == 'SELL' else "-",
                             "Net PnL": f"₹{net_p:+,.2f}" if act == 'SELL' else "-"
