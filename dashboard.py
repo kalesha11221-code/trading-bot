@@ -44,15 +44,17 @@ def get_state_smart(collection_name, default_val=None):
     if RENDER_STATE:
         key_map = {
             "bot_heartbeat": "heartbeat",
+            "fo_heartbeat": "fo_heartbeat",
             "dca_state": "dca_state",
             "fo_state": "fo_state",
             "live_scan_status": "scan_status",
+            "fo_scan_status": "fo_scan_status",
         }
         r_key = key_map.get(collection_name)
         if r_key and r_key in RENDER_STATE:
             render_val = RENDER_STATE[r_key]
 
-    if collection_name == "bot_heartbeat" and isinstance(mongo_val, dict) and isinstance(render_val, dict):
+    if collection_name in ("bot_heartbeat", "fo_heartbeat") and isinstance(mongo_val, dict) and isinstance(render_val, dict):
         m_ping = float(mongo_val.get("last_ping", 0) or 0)
         r_ping = float(render_val.get("last_ping", 0) or 0)
         return mongo_val if m_ping >= r_ping else render_val
@@ -2411,11 +2413,28 @@ if tab_futures is not None:
     with tab_futures:
         if is_angel_mode:
             st.markdown("### 🚀 NSE AI Virtual Futures Simulator (5x LONG & SHORT — ₹0 Real Money Risk)")
-            st.caption("🔒 100% పేపర్ సిమ్యులేటర్: నిఫ్టీ 50, బ్యాంక్‌నిఫ్టీ & టాప్ NSE స్టాక్స్ పై LONG (బుల్లిష్) మరియు SHORT (బేరిష్) AI ట్రేడ్స్ (₹5,000 మార్జిన్, 5x లివరేజ్, 2:1 రిస్క్-రివార్డ్). మీ Angel One రియల్ క్యాష్ టచ్ అవ్వదు.")
+            st.caption("🔒 100% పేపర్ సిమ్యులేటర్: నిఫ్టీ 50, బ్యాంక్‌నిఫ్టీ & గోల్డెన్ పిక్స్ NSE స్టాక్స్ పై ML + SMC + TradingView కన్ఫర్మేషన్‌తో LONG/SHORT 5x AI ట్రేడ్స్. మీ Angel One రియల్ క్యాష్ టచ్ అవ్వదు.")
         else:
             st.markdown("### 🚀 Crypto Futures Paper Trading (5x Leverage)")
-            st.caption("Simulated institutional paper trading with ₹5,000/trade margin, 5x leverage, and strict 2:1 risk-protection guards. Real-time PnL updates:")
-        
+            st.caption("Simulated institutional paper trading with ₹5,000/trade margin, 5x leverage, ML + SMC + BTC macro confluence. Real-time PnL updates:")
+
+        fo_hb = get_state_smart('fo_heartbeat', {})
+        fo_scan = get_state_smart('fo_scan_status', {})
+        if isinstance(fo_hb, dict) and fo_hb:
+            fo_ping = float(fo_hb.get("last_ping", 0) or 0)
+            fo_age = time.time() - fo_ping if fo_ping > 0 else 9999
+            fo_st = str(fo_hb.get("status", "RUNNING"))
+            if fo_st == "MARKET CLOSED":
+                fo_badge = f"🌙 MARKET CLOSED (Last: {fo_hb.get('timestamp', '-')})"
+            elif fo_age < 120:
+                fo_badge = f"🟢 AI FUTURES ONLINE (Loop #{fo_hb.get('loop_count', 0)} | {fo_hb.get('timestamp', '-')})"
+            else:
+                fo_badge = f"🟡 AI FUTURES STANDBY (Last Ping: {fo_hb.get('timestamp', '-')})"
+            fo_regime = f"Nifty: {fo_hb.get('nifty_bias', 'FLAT')} ({float(fo_hb.get('nifty_ret', 0.0) or 0.0):+.2f}%)" if is_angel_mode else f"BTC Macro: {fo_hb.get('btc_trend', 'NEUTRAL')}"
+            st.info(f"**{fo_badge}** &nbsp;|&nbsp; **Regime:** {fo_regime} &nbsp;|&nbsp; **{fo_hb.get('last_action', 'Scanning...')}**")
+        else:
+            st.info("⏳ AI Futures ఇంజన్ మొదటి స్కాన్ కోసం సిద్ధమవుతోంది (Render/GitHub Actions రన్నర్ అప్‌డేట్ అయిన తర్వాత లైవ్ హార్ట్‌బీట్ ఇక్కడ కనిపిస్తుంది).")
+
         futures_state = get_state_smart('fo_state')
         if is_angel_mode and isinstance(futures_state, dict):
             futures_state = {k: v for k, v in futures_state.items() if k.endswith('.NS') or k.endswith('.BO') or k.startswith('^')}
@@ -2423,7 +2442,7 @@ if tab_futures is not None:
             futures_state = {k: v for k, v in futures_state.items() if not (k.endswith('.NS') or k.endswith('.BO') or k.startswith('^'))}
                 
         if not futures_state:
-            st.info("No active futures positions open currently. Waiting for institutional HTF + ADX + Opening Range confluence (LONG/SHORT)...")
+            st.info("No active futures positions open currently. Waiting for high-conviction ML + SMC + Opening Range confluence (LONG/SHORT)...")
         else:
             f_rows = []
             for fsym, finfo in futures_state.items():
@@ -2443,6 +2462,9 @@ if tab_futures is not None:
                 f_qty = float(finfo['qty'])
                 f_margin = float(finfo['margin'])
                 f_lev = int(finfo['leverage'])
+                f_peak = float(finfo.get('peak_roe', 0.0) or 0.0)
+                f_score = float(finfo.get('ai_score', 0.0) or 0.0)
+                f_thesis = str(finfo.get('thesis', '') or '')[:70]
                 is_f_nse = fsym.endswith('.NS') or fsym.endswith('.BO') or fsym.startswith('^')
                 c_sym_f = "₹" if is_f_nse else "$"
                 
@@ -2456,15 +2478,16 @@ if tab_futures is not None:
                 
                 pnl_c = "#00e676" if f_pnl_inr >= 0 else "#ff5252"
                 side_bg = "#004d40" if f_side == 'LONG' else "#4a148c"
+                score_tag = f"Score {f_score:.1f}/10 | " if f_score > 0 else ""
                 
                 row_html = (
                     f"<tr>"
-                    f"<td><b style='color:#e0e3eb;'>{fsym}</b></td>"
+                    f"<td><b style='color:#e0e3eb;'>{fsym}</b><br><span style='font-size:10px;color:#90caf9;'>{score_tag}{f_thesis}</span></td>"
                     f"<td><span style='background:{side_bg};padding:3px 6px;border-radius:4px;font-weight:bold;'>{f_side}</span> {f_lev}x</td>"
                     f"<td>{c_sym_f}{f_entry:,.2f}</td>"
                     f"<td style='color:#00bcd4;'>{c_sym_f}{f_live:,.2f}</td>"
                     f"<td>₹{f_margin:,.2f}</td>"
-                    f"<td style='color:{pnl_c};font-weight:bold;'>₹{f_pnl_inr:+.2f} ({f_roe:+.2f}%)</td>"
+                    f"<td style='color:{pnl_c};font-weight:bold;'>₹{f_pnl_inr:+.2f} ({f_roe:+.2f}% ROE)<br><span style='font-size:10px;color:#ffd54f;'>Peak: {f_peak:+.2f}%</span></td>"
                     f"</tr>"
                 )
                 f_rows.append(row_html)
@@ -2473,7 +2496,7 @@ if tab_futures is not None:
             f_table = (
                 "<table class='zk-pos-table' style='width:100%;border-collapse:separate;border-spacing:0;background:#131722;border:1px solid #2a2e39;border-radius:10px;overflow:hidden;'>"
                 "<thead><tr style='background:#181c27;'>"
-                "<th style='padding:11px 12px;color:#787b86;'>Symbol</th>"
+                "<th style='padding:11px 12px;color:#787b86;'>Symbol & AI Thesis</th>"
                 "<th style='padding:11px 12px;color:#787b86;'>Side & Leverage</th>"
                 "<th style='padding:11px 12px;color:#787b86;'>Entry Price</th>"
                 "<th style='padding:11px 12px;color:#00bcd4;'>Live Price</th>"
@@ -2492,14 +2515,65 @@ if tab_futures is not None:
                         st.session_state['selected_chart_sym'] = fsym_btn
                         st.toast(f"✅ {fsym_btn} loaded! Inspect in '📊 Pro Charts & Patterns' tab.", icon="🕯️")
                         st.rerun()
-            
+
+        st.markdown("---")
+        st.markdown("#### 🔍 AI Futures Live Market Radar (ML + SMC + TradingView + ADX)")
+        scan_rows_fo = fo_scan.get("rows", []) if isinstance(fo_scan, dict) else []
+        if scan_rows_fo:
+            radar_disp = []
+            for sr in scan_rows_fo:
+                if not isinstance(sr, dict):
+                    continue
+                s_nm = str(sr.get("symbol", ""))
+                is_s_nse = s_nm.endswith('.NS') or s_nm.endswith('.BO') or s_nm.startswith('^')
+                if is_angel_mode and not is_s_nse:
+                    continue
+                if (not is_angel_mode) and is_s_nse:
+                    continue
+                c_pf = "₹" if is_s_nse else "$"
+                radar_disp.append({
+                    "Asset": s_nm.replace(".NS", "").replace("-USD", "") + (" ⭐" if sr.get("is_golden") else ""),
+                    "Price": f"{c_pf}{float(sr.get('price', 0) or 0):,.2f}",
+                    "Signal": sr.get("signal", "HOLD"),
+                    "AI Score": f"{float(sr.get('ai_score', 0) or 0):.1f}/10",
+                    "ML 1H%": f"{float(sr.get('ml_prob', 0.5) or 0.5)*100:.0f}%",
+                    "1H SMC": sr.get("smc_bias", "NEUTRAL"),
+                    "TV Rating": sr.get("tv_signal", "N/A"),
+                    "ADX / RSI": f"{float(sr.get('adx', 0) or 0):.1f} / {float(sr.get('rsi', 50) or 50):.1f}",
+                    "RS Alpha": f"{float(sr.get('rs_alpha', 0) or 0):+.2f}%",
+                    "AI Decision Reason": sr.get("thesis", ""),
+                })
+            if radar_disp:
+                safe_dataframe(pd.DataFrame(radar_disp), hide_index=True)
+            else:
+                st.caption("Active mode స్కాన్ డేటా తదుపరి మార్కెట్ సైకిల్‌లో లోడ్ అవుతుంది.")
+        else:
+            st.caption("AI Futures మార్కెట్ ఓపెన్ అయినప్పుడు ప్రతీ స్టాక్ యొక్క ML%, SMC & ADX లైవ్ స్కోర్‌లు ఇక్కడ చూపిస్తుంది.")
+
         st.markdown("---")
         st.markdown("#### 📋 Futures Closed Trades History")
         try:
             f_df = db_helper.get_trade_history_df(is_futures=True)
-            if not f_df.empty:
-                safe_dataframe(f_df.tail(15).iloc[::-1], hide_index=True)
-        except:
+            if not f_df.empty and 'Symbol' in f_df.columns:
+                if is_angel_mode:
+                    f_df_mode = f_df[f_df['Symbol'].astype(str).str.endswith(('.NS', '.BO')) | f_df['Symbol'].astype(str).str.startswith('^')].copy()
+                else:
+                    f_df_mode = f_df[f_df['Symbol'].astype(str).str.endswith(('-USD', '-USDT'))].copy()
+                if not f_df_mode.empty:
+                    closed_f = f_df_mode[f_df_mode['Action'].astype(str).str.upper() == 'CLOSE']
+                    f_gross = pd.to_numeric(closed_f['Profit_INR'], errors='coerce').fillna(0.0).sum() if not closed_f.empty else 0.0
+                    f_wins = int((pd.to_numeric(closed_f['Profit_INR'], errors='coerce').fillna(0.0) > 0).sum()) if not closed_f.empty else 0
+                    f_wr = (f_wins / len(closed_f) * 100.0) if len(closed_f) > 0 else 0.0
+                    fm1, fm2, fm3 = st.columns(3)
+                    fm1.metric("Closed Futures Trades", f"{len(closed_f)}")
+                    fm2.metric("Futures Win Rate", f"{f_wr:.1f}%", f"{f_wins}/{len(closed_f)} Wins")
+                    fm3.metric("Gross Realized Futures PnL", f"₹{f_gross:+,.2f}")
+                    safe_dataframe(f_df_mode.tail(20).iloc[::-1], hide_index=True)
+                else:
+                    st.info(f"ఇంకా {'NSE Virtual Futures' if is_angel_mode else 'Crypto Futures'} ట్రేడ్లు నమోదు కాలేదు. మార్కెట్ గంటల్లో హై-కన్విక్షన్ సిగ్నల్ రాగానే ఆటోమేటిక్‌గా ఇక్కడ రికార్డ్ అవుతాయి.")
+            else:
+                st.info("ఇంకా Futures ట్రేడ్ హిస్టరీ ఖాళీగా ఉంది.")
+        except Exception:
             pass
 
 
@@ -3054,212 +3128,235 @@ with tab_charts:
 # TAB 5: 📋 Order Book & Performance History
 # =============================================================
 with tab_orders:
-    if is_angel_mode:
-        st.subheader("📋 Angel One Order Book & Settlement Statement")
-        st.caption("Official Angel One SmartAPI trade ledger, brokerage breakdown, and regulatory settlement statement:")
-
-        col_s1, col_s2 = st.columns([3, 1])
-        with col_s1:
-            st.markdown("#### 🇮🇳 Angel One Executed Orders & Settlement Ledger")
-        with col_s2:
-            if st.button("🔄 Refresh Orders", key="btn_ref_angel_orders", use_container_width=True):
+    def _render_futures_orders_section(is_nse_only=True, key_suffix="nse"):
+        col_f1, col_f2 = st.columns([3, 1])
+        with col_f1:
+            hdr = "#### 🚀 NSE AI Futures Order Book (5x LONG & SHORT)" if is_nse_only else "#### 🚀 Crypto Futures Order Book (5x Orders Log)"
+            st.markdown(hdr)
+        with col_f2:
+            if st.button("🗑️ Reset Futures History", key=f"btn_reset_fut_{key_suffix}"):
+                db_helper.reset_trade_history(is_futures=True)
+                db_helper.save_state('fo_state', {})
                 try:
-                    db_helper.sync_cloud_to_local(is_futures=False)
+                    requests.get("https://trading-bot-leaw.onrender.com/reset_futures", timeout=4)
                 except Exception:
                     pass
+                st.cache_data.clear()
+                st.toast("✅ Futures trade history permanently cleared!", icon="🗑️")
                 st.rerun()
 
-        df_perf = db_helper.get_trade_history_df(is_futures=False)
-        if (df_perf.empty or len(df_perf) <= 10) and os.path.exists('trades_log.csv'):
+        df_fo = db_helper.get_trade_history_df(is_futures=True)
+        if not df_fo.empty and 'Symbol' in df_fo.columns:
+            sym_series = df_fo['Symbol'].astype(str)
+            if is_nse_only:
+                df_fo = df_fo[sym_series.str.endswith(('.NS', '.BO')) | sym_series.str.startswith('^')].copy()
+            else:
+                df_fo = df_fo[sym_series.str.endswith(('-USD', '-USDT'))].copy()
+
+        if not df_fo.empty:
             try:
-                csv_df = pd.read_csv('trades_log.csv')
-                if len(csv_df) > len(df_perf):
-                    df_perf = csv_df
+                enriched_fut = []
+                total_fut_fees = 0.0
+                total_fut_gross = 0.0
+                closed_fo_count = 0
+                fo_wins = 0
+                fo_losses = 0
+
+                for _, r in df_fo.iterrows():
+                    sym_val = str(r.get('Symbol', ''))
+                    c_mark = "₹" if (sym_val.endswith(('.NS', '.BO')) or sym_val.startswith('^')) else "$"
+                    margin = float(r.get('Margin', 5000.0) or 5000.0)
+                    lev = int(r.get('Leverage', 5) or 5)
+                    notional = margin * lev
+                    act = str(r.get('Action', '')).upper()
+                    gross_pnl = float(r.get('Profit_INR', 0.0) or 0.0)
+
+                    per_trade_fee = round(notional * 0.0005, 2) if act == 'OPEN' else round(notional * 0.001, 2)
+                    total_fut_fees += per_trade_fee
+
+                    if act == 'CLOSE':
+                        closed_fo_count += 1
+                        total_fut_gross += gross_pnl
+                        if gross_pnl > 0:
+                            fo_wins += 1
+                        elif gross_pnl < 0:
+                            fo_losses += 1
+                        net_fo_pnl = round(gross_pnl - per_trade_fee, 2)
+                    else:
+                        net_fo_pnl = 0.0
+
+                    entry_val = float(r.get('EntryPrice', 0) or 0)
+                    exit_val = float(r.get('ExitPrice', 0) or 0)
+
+                    enriched_fut.append({
+                        "Time (IST)": r.get('Timestamp'),
+                        "Symbol": sym_val.replace('.NS', '').replace('-USD', ''),
+                        "Action": act,
+                        "Side": f"{r.get('Side')} {lev}x",
+                        "Entry Price": f"{c_mark}{entry_val:,.2f}",
+                        "Exit Price": f"{c_mark}{exit_val:,.2f}" if exit_val > 0 else "-",
+                        "Margin": f"₹{margin:,.2f}",
+                        "Fees": f"₹{per_trade_fee:.2f}",
+                        "Gross P&L": f"₹{gross_pnl:+.2f}" if act == 'CLOSE' else "-",
+                        "Net P&L": f"₹{net_fo_pnl:+.2f}" if act == 'CLOSE' else "-"
+                    })
+
+                fo_win_rate = (fo_wins / closed_fo_count * 100) if closed_fo_count > 0 else 0.0
+                net_fut_total = (total_fut_gross - total_fut_fees) if closed_fo_count > 0 else 0.0
+
+                fp1, fp2, fp3, fp4 = st.columns(4)
+                fp1.metric("Closed Futures Trades", f"{closed_fo_count}")
+                fp2.metric("Futures Win Rate", f"{fo_win_rate:.1f}%", f"{fo_wins}W | {fo_losses}L")
+                fp3.metric("Futures Fees", f"₹{total_fut_fees:,.2f}", "Est Brokerage/Fees")
+                f_net_col = "normal" if net_fut_total >= 0 else "inverse"
+                fp4.metric("Net Realized Profit", f"₹{net_fut_total:,.2f}", f"{net_fut_total:+.2f}", f_net_col)
+
+                safe_dataframe(pd.DataFrame(enriched_fut).iloc[::-1], hide_index=True)
             except Exception:
-                pass
+                st.info("Futures trades are being recorded...")
+        else:
+            st.info(f"ఇంకా {'NSE AI Futures' if is_nse_only else 'Crypto Futures'} ఆర్డర్లు రికార్డ్ కాలేదు.")
 
-        df_perf_valid = pd.DataFrame()
-        if not df_perf.empty and 'Symbol' in df_perf.columns:
-            df_perf_valid = df_perf[df_perf['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
-            if 'Time' in df_perf_valid.columns:
-                df_perf_valid = df_perf_valid.sort_values('Time', ascending=True)
+    if is_angel_mode:
+        st.subheader("📋 Angel One Order Book & Settlement Statement")
+        st.caption("Official Angel One SmartAPI trade ledger, NSE Virtual 5x Futures log, brokerage breakdown, and settlement statement:")
 
-        if not df_perf_valid.empty:
-            def _est_nse_charges(val_inr):
-                val_inr = max(1.0, float(val_inr))
-                brok = max(2.5, min(20.0, val_inr * 0.0025)) * 2.0
-                stt = val_inr * 0.00025
-                exch = (val_inr * 2.0) * 0.0000345
-                gst = (brok + exch) * 0.18
-                stamp = val_inr * 0.00003
-                sebi = (val_inr * 2.0) * 0.000001
-                return max(15.00, round(brok + stt + exch + gst + stamp + sebi, 2))
+        ord_tab_spot, ord_tab_fut = st.tabs([
+            "📌 NSE Equity Intraday Orders (Spot/MIS)",
+            "🚀 NSE AI Futures (5x LONG & SHORT) Orders"
+        ])
+        with ord_tab_fut:
+            _render_futures_orders_section(is_nse_only=True, key_suffix="nse")
+        with ord_tab_spot:
+            col_s1, col_s2 = st.columns([3, 1])
+            with col_s1:
+                st.markdown("#### 🇮🇳 Angel One Executed Orders & Settlement Ledger")
+            with col_s2:
+                if st.button("🔄 Refresh Orders", key="btn_ref_angel_orders", use_container_width=True):
+                    try:
+                        db_helper.sync_cloud_to_local(is_futures=False)
+                    except Exception:
+                        pass
+                    st.rerun()
 
-            # Today Summary + All-Time Metrics
-            today_d = get_ist_now().strftime('%Y-%m-%d')
-            sells_valid = df_perf_valid[df_perf_valid['Action'].astype(str).str.upper() == 'SELL']
-            total_sell_cnt = len(sells_valid)
-            tot_gross = 0.0
-            tot_net = 0.0
-            win_cnt = 0
-            today_sells_cnt = 0
-            today_gross = 0.0
-            today_net = 0.0
-            today_wins = 0
-            for idx, r in sells_valid.iterrows():
+            df_perf = db_helper.get_trade_history_df(is_futures=False)
+            if (df_perf.empty or len(df_perf) <= 10) and os.path.exists('trades_log.csv'):
                 try:
-                    p = float(str(r.get('Profit', '0.0')).replace('₹', '').replace(',', '').strip() or 0.0)
-                    pr_s = float(r.get('Price', 0) or 0)
-                    sh_s = float(r.get('Shares', 0) or 0)
-                    c_charge = _est_nse_charges(pr_s * sh_s)
-                    tot_gross += p
-                    tot_net += (p - c_charge)
-                    if p > 0: win_cnt += 1
-                    if str(r.get('Time', '')).startswith(today_d):
-                        today_sells_cnt += 1
-                        today_gross += p
-                        today_net += (p - c_charge)
-                        if p > 0: today_wins += 1
+                    csv_df = pd.read_csv('trades_log.csv')
+                    if len(csv_df) > len(df_perf):
+                        df_perf = csv_df
                 except Exception:
                     pass
 
-            win_rate_val = round((win_cnt / total_sell_cnt * 100.0), 1) if total_sell_cnt > 0 else 0.0
-            if today_sells_cnt > 0:
-                st.success(f"🎯 **ఈ రోజు ({today_d}) Sniper ఫలితం:** {today_sells_cnt} Closed ({today_wins}/{today_sells_cnt} Wins) | **Gross:** `₹{today_gross:+,.2f}` | **Net (ఛార్జీల తర్వాత):** `₹{today_net:+,.2f}`")
+            df_perf_valid = pd.DataFrame()
+            if not df_perf.empty and 'Symbol' in df_perf.columns:
+                df_perf_valid = df_perf[df_perf['Symbol'].astype(str).str.endswith(('.NS', '.BO'))].copy()
+                if 'Time' in df_perf_valid.columns:
+                    df_perf_valid = df_perf_valid.sort_values('Time', ascending=True)
 
-            m1, m2, m3, m4 = st.columns(4)
-            with m1:
-                st.metric("📦 Total Orders", f"{len(df_perf_valid)} Orders", f"{total_sell_cnt} Closed")
-            with m2:
-                p_col = "normal" if tot_gross >= 0 else "inverse"
-                st.metric("💰 All-Time Gross P&L", f"₹{tot_gross:+,.2f}", f"₹{tot_net:+,.2f} Net", delta_color=p_col)
-            with m3:
-                st.metric("🎯 All-Time Win Rate", f"{win_rate_val:.1f}%", f"{win_cnt}/{total_sell_cnt} Wins")
-            with m4:
-                mode_lbl = "Angel One Virtual" if is_angel_virtual else "Angel One Live"
-                st.metric("⚡ Active Broker Mode", mode_lbl, f"₹{initial_capital:,.0f} (5x MIS)")
+            if not df_perf_valid.empty:
+                def _est_nse_charges(val_inr):
+                    val_inr = max(1.0, float(val_inr))
+                    brok = max(2.5, min(20.0, val_inr * 0.0025)) * 2.0
+                    stt = val_inr * 0.00025
+                    exch = (val_inr * 2.0) * 0.0000345
+                    gst = (brok + exch) * 0.18
+                    stamp = val_inr * 0.00003
+                    sebi = (val_inr * 2.0) * 0.000001
+                    return max(15.00, round(brok + stt + exch + gst + stamp + sebi, 2))
 
-            st.markdown("---")
-            enriched_spot = []
-            for idx, r in df_perf_valid.iterrows():
-                try:
-                    pr = float(r.get('Price', 0) or 0)
-                    sh = float(r.get('Shares', 0) or 0)
-                except Exception:
-                    pr, sh = 0.0, 0.0
-                sym = str(r.get('Symbol', '')).replace('.NS', '')
-                val_inr = pr * sh
-                act = str(r.get('Action', '')).upper()
-                raw_prof = str(r.get('Profit', '0')).replace('₹', '').replace('$', '').replace(',', '').strip()
-                try: g_prof = float(raw_prof)
-                except Exception: g_prof = 0.0
+                # Today Summary + All-Time Metrics
+                today_d = get_ist_now().strftime('%Y-%m-%d')
+                sells_valid = df_perf_valid[df_perf_valid['Action'].astype(str).str.upper() == 'SELL']
+                total_sell_cnt = len(sells_valid)
+                tot_gross = 0.0
+                tot_net = 0.0
+                win_cnt = 0
+                today_sells_cnt = 0
+                today_gross = 0.0
+                today_net = 0.0
+                today_wins = 0
+                for idx, r in sells_valid.iterrows():
+                    try:
+                        p = float(str(r.get('Profit', '0.0')).replace('₹', '').replace(',', '').strip() or 0.0)
+                        pr_s = float(r.get('Price', 0) or 0)
+                        sh_s = float(r.get('Shares', 0) or 0)
+                        c_charge = _est_nse_charges(pr_s * sh_s)
+                        tot_gross += p
+                        tot_net += (p - c_charge)
+                        if p > 0: win_cnt += 1
+                        if str(r.get('Time', '')).startswith(today_d):
+                            today_sells_cnt += 1
+                            today_gross += p
+                            today_net += (p - c_charge)
+                            if p > 0: today_wins += 1
+                    except Exception:
+                        pass
 
-                est_charges = _est_nse_charges(val_inr)
-                net_p = round(g_prof - est_charges, 2) if act == 'SELL' else 0.0
+                win_rate_val = round((win_cnt / total_sell_cnt * 100.0), 1) if total_sell_cnt > 0 else 0.0
+                if today_sells_cnt > 0:
+                    st.success(f"🎯 **ఈ రోజు ({today_d}) Sniper ఫలితం:** {today_sells_cnt} Closed ({today_wins}/{today_sells_cnt} Wins) | **Gross:** `₹{today_gross:+,.2f}` | **Net (ఛార్జీల తర్వాత):** `₹{today_net:+,.2f}`")
 
-                enriched_spot.append({
-                    "Time (IST)": r.get('Time'),
-                    "Symbol": sym,
-                    "Action": act,
-                    "Price": f"₹{pr:,.2f}",
-                    "Quantity": f"{int(sh) if sh == int(sh) else sh}",
-                    "Turnover (5x)": f"₹{val_inr:,.2f}",
-                    "Est Charges": f"₹{est_charges:.2f}" if act == 'SELL' else "-",
-                    "Gross P&L": f"₹{g_prof:+,.2f}" if act == 'SELL' else "-",
-                    "Net Settlement": f"₹{net_p:+,.2f}" if act == 'SELL' else "-"
-                })
+                m1, m2, m3, m4 = st.columns(4)
+                with m1:
+                    st.metric("📦 Total Orders", f"{len(df_perf_valid)} Orders", f"{total_sell_cnt} Closed")
+                with m2:
+                    p_col = "normal" if tot_gross >= 0 else "inverse"
+                    st.metric("💰 All-Time Gross P&L", f"₹{tot_gross:+,.2f}", f"₹{tot_net:+,.2f} Net", delta_color=p_col)
+                with m3:
+                    st.metric("🎯 All-Time Win Rate", f"{win_rate_val:.1f}%", f"{win_cnt}/{total_sell_cnt} Wins")
+                with m4:
+                    mode_lbl = "Angel One Virtual" if is_angel_virtual else "Angel One Live"
+                    st.metric("⚡ Active Broker Mode", mode_lbl, f"₹{initial_capital:,.0f} (5x MIS)")
 
-            safe_dataframe(pd.DataFrame(enriched_spot).iloc[::-1].reset_index(drop=True), hide_index=True)
-        else:
-            st.info("No prior NSE orders recorded yet.")
+                st.markdown("---")
+                enriched_spot = []
+                for idx, r in df_perf_valid.iterrows():
+                    try:
+                        pr = float(r.get('Price', 0) or 0)
+                        sh = float(r.get('Shares', 0) or 0)
+                    except Exception:
+                        pr, sh = 0.0, 0.0
+                    sym = str(r.get('Symbol', '')).replace('.NS', '')
+                    val_inr = pr * sh
+                    act = str(r.get('Action', '')).upper()
+                    raw_prof = str(r.get('Profit', '0')).replace('₹', '').replace('$', '').replace(',', '').strip()
+                    try: g_prof = float(raw_prof)
+                    except Exception: g_prof = 0.0
+
+                    est_charges = _est_nse_charges(val_inr)
+                    net_p = round(g_prof - est_charges, 2) if act == 'SELL' else 0.0
+
+                    enriched_spot.append({
+                        "Time (IST)": r.get('Time'),
+                        "Symbol": sym,
+                        "Action": act,
+                        "Price": f"₹{pr:,.2f}",
+                        "Quantity": f"{int(sh) if sh == int(sh) else sh}",
+                        "Turnover (5x)": f"₹{val_inr:,.2f}",
+                        "Est Charges": f"₹{est_charges:.2f}" if act == 'SELL' else "-",
+                        "Gross P&L": f"₹{g_prof:+,.2f}" if act == 'SELL' else "-",
+                        "Net Settlement": f"₹{net_p:+,.2f}" if act == 'SELL' else "-"
+                    })
+
+                safe_dataframe(pd.DataFrame(enriched_spot).iloc[::-1].reset_index(drop=True), hide_index=True)
+            else:
+                st.info("No prior NSE orders recorded yet.")
 
     else:
         # 🌐 Binance Paper Trading Mode: Pure Crypto Orders
         st.subheader("📋 Crypto Paper Trading Orders Log")
         st.caption("Historical simulated trades and performance metrics for Spot and Futures practice:")
 
-        df_fo_cnt = len(db_helper.get_trade_history_df(is_futures=True))
+        df_fo_all = db_helper.get_trade_history_df(is_futures=True)
+        df_fo_crypto_cnt = len(df_fo_all[df_fo_all['Symbol'].astype(str).str.endswith(('-USD', '-USDT'))]) if (not df_fo_all.empty and 'Symbol' in df_fo_all.columns) else 0
         df_sp = db_helper.get_trade_history_df(is_futures=False)
         df_sp_crypto = df_sp[df_sp['Symbol'].astype(str).str.endswith(('-USD', '-USDT'))] if not df_sp.empty else pd.DataFrame()
         
-        hist_tab_spot, hist_tab_fut = st.tabs([f"📌 Crypto Spot Orders ({len(df_sp_crypto)})", f"🚀 Crypto Futures (5x) Orders ({df_fo_cnt})"])
+        hist_tab_spot, hist_tab_fut = st.tabs([f"📌 Crypto Spot Orders ({len(df_sp_crypto)})", f"🚀 Crypto Futures (5x) Orders ({df_fo_crypto_cnt})"])
 
         with hist_tab_fut:
-            col_f1, col_f2 = st.columns([3, 1])
-            with col_f1:
-                st.markdown("#### 🚀 Futures Order Book (Futures 5x Orders Log)")
-            with col_f2:
-                if st.button("🗑️ Reset Futures History", key="btn_reset_fut"):
-                    db_helper.reset_trade_history(is_futures=True)
-                    db_helper.save_state('fo_state', {})
-                    try:
-                        requests.get("https://trading-bot-leaw.onrender.com/reset_futures", timeout=4)
-                    except Exception:
-                        pass
-                    st.cache_data.clear()
-                    st.toast("✅ Futures trade history permanently cleared!", icon="🗑️")
-                    st.rerun()
-
-            df_fo = db_helper.get_trade_history_df(is_futures=True)
-            if not df_fo.empty:
-                try:
-                    enriched_fut = []
-                    total_fut_fees = 0.0
-                    total_fut_gross = 0.0
-                    closed_fo_count = 0
-                    fo_wins = 0
-                    fo_losses = 0
-                    
-                    for idx, r in df_fo.iterrows():
-                        margin = float(r.get('Margin', 5000.0))
-                        lev = int(r.get('Leverage', 5))
-                        notional = margin * lev
-                        act = str(r.get('Action', '')).upper()
-                        gross_pnl = float(r.get('Profit_INR', 0.0))
-                        
-                        per_trade_fee = round(notional * 0.0005, 2) if act == 'OPEN' else round(notional * 0.001, 2)
-                        total_fut_fees += per_trade_fee
-                        
-                        if act == 'CLOSE':
-                            closed_fo_count += 1
-                            total_fut_gross += gross_pnl
-                            if gross_pnl > 0: fo_wins += 1
-                            elif gross_pnl < 0: fo_losses += 1
-                            net_fo_pnl = round(gross_pnl - per_trade_fee, 2)
-                        else:
-                            net_fo_pnl = 0.0
-                            
-                        entry_val = float(r.get('EntryPrice', 0))
-                        exit_val = float(r.get('ExitPrice', 0))
-                        
-                        enriched_fut.append({
-                            "Time (IST)": r.get('Timestamp'),
-                            "Symbol": str(r.get('Symbol', '')).replace('-USD', ''),
-                            "Action": act,
-                            "Side": f"{r.get('Side')} {lev}x",
-                            "Entry Price": f"${entry_val:,.2f}",
-                            "Exit Price": f"${exit_val:,.2f}" if exit_val > 0 else "-",
-                            "Margin": f"₹{margin:,.2f}",
-                            "Fees (0.05%)": f"₹{per_trade_fee:.2f}",
-                            "Gross P&L": f"₹{gross_pnl:+.2f}" if act == 'CLOSE' else "-",
-                            "Net P&L": f"₹{net_fo_pnl:+.2f}" if act == 'CLOSE' else "-"
-                        })
-                        
-                    fo_win_rate = (fo_wins / closed_fo_count * 100) if closed_fo_count > 0 else 0.0
-                    net_fut_total = (total_fut_gross - total_fut_fees) if closed_fo_count > 0 else 0.0
-                    
-                    fp1, fp2, fp3, fp4 = st.columns(4)
-                    fp1.metric("Closed Futures Trades", f"{closed_fo_count}")
-                    fp2.metric("Futures Win Rate", f"{fo_win_rate:.1f}%", f"{fo_wins}W | {fo_losses}L")
-                    fp3.metric("Futures Fees", f"₹{total_fut_fees:,.2f}", "0.05% Taker Fee")
-                    f_net_col = "normal" if net_fut_total >= 0 else "inverse"
-                    fp4.metric("Net Realized Profit", f"₹{net_fut_total:,.2f}", f"{net_fut_total:+.2f}", f_net_col)
-                    
-                    safe_dataframe(pd.DataFrame(enriched_fut).iloc[::-1], hide_index=True)
-                except Exception as e:
-                    st.info("Futures trades are being recorded...")
-            else:
-                st.info("No futures trade logs yet.")
+            _render_futures_orders_section(is_nse_only=False, key_suffix="crypto")
 
         with hist_tab_spot:
             col_s1, col_s2 = st.columns([3, 1])

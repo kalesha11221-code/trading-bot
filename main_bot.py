@@ -37,6 +37,7 @@ class BotWebHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "mode": binance_bot.get_current_trading_mode(),
                 "heartbeat": db_helper.get_state("bot_heartbeat", {}),
+                "fo_heartbeat": db_helper.get_state("fo_heartbeat", {}),
             })
             return
 
@@ -98,9 +99,11 @@ class BotWebHandler(BaseHTTPRequestHandler):
                 "status": "Trading Bot is running 24/7 in Cloud...",
                 "MongoDB_Link": mongo_link,
                 "heartbeat": db_helper.get_state("bot_heartbeat", {}),
+                "fo_heartbeat": db_helper.get_state("fo_heartbeat", {}),
                 "dca_state": db_helper.get_state("dca_state", {}),
                 "fo_state": db_helper.get_state("fo_state", {}),
                 "scan_status": db_helper.get_state("live_scan_status", {}),
+                "fo_scan_status": db_helper.get_state("fo_scan_status", {}),
                 "trades_log": db_helper.get_trade_history_csv(is_futures=False),
                 "fo_trades_log": db_helper.get_trade_history_csv(is_futures=True),
             }

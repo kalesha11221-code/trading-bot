@@ -209,6 +209,10 @@ def sync_cloud_to_local(is_futures=False):
             with open(file_name, 'w', encoding='utf-8') as f:
                 f.writelines(lines)
             print(f"✅ Restored {len(docs)} trades from MongoDB Cloud into {file_name}!", flush=True)
+        else:
+            # Keep local CSV aligned with authoritative empty cloud collection
+            with open(file_name, 'w', encoding='utf-8') as f:
+                f.write(header)
     except Exception as e:
         print(f"sync_cloud_to_local error: {e}", flush=True)
 
@@ -257,6 +261,13 @@ def get_trade_history_df(is_futures=False):
                 except Exception:
                     pass
                 return df
+            # Authoritative empty collection in MongoDB: keep local cache empty instead of resurrecting stale CSV rows
+            try:
+                with open(file_name, 'w', encoding='utf-8') as f:
+                    f.write(header)
+            except Exception:
+                pass
+            return pd.DataFrame(columns=fields)
         except Exception:
             _db = None
             _client = None
