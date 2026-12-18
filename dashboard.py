@@ -1658,10 +1658,10 @@ for sym_t, _, _ in _TICKER_META:
             live_prices[sym_t] = {"price": p, "change_pct": c_pct, "high": p*1.01, "low": p*0.99, "volume": 0.0}
         else:
             try:
-                t = yf.Ticker(sym_t)
-                p = float(t.fast_info['lastPrice'])
-                prev = float(t.fast_info.get('previousClose', p))
-                c_pct = ((p - prev) / prev * 100) if prev > 0 else 0.0
+                t_info = yf.Ticker(sym_t).info or {}
+                p = float(t_info.get('regularMarketPrice') or t_info.get('currentPrice') or 0.0)
+                prev = float(t_info.get('previousClose') or t_info.get('regularMarketPreviousClose') or p)
+                c_pct = ((p - prev) / prev * 100) if (p > 0 and prev > 0) else 0.0
                 live_prices[sym_t] = {"price": p, "change_pct": c_pct, "high": p*1.01, "low": p*0.99, "volume": 0.0}
             except Exception:
                 live_prices[sym_t] = {"price": 0.0, "change_pct": 0.0, "high": 0.0, "low": 0.0, "volume": 0.0}
@@ -2452,7 +2452,8 @@ if tab_futures is not None:
                     f_live = float(scanned_assets.get(fsym, {}).get("price", 0.0) or 0.0)
                 if f_live <= 0:
                     try:
-                        f_live = float(yf.Ticker(fsym).fast_info.get('lastPrice', 0.0) or 0.0)
+                        f_info = yf.Ticker(fsym).info or {}
+                        f_live = float(f_info.get('regularMarketPrice') or f_info.get('currentPrice') or 0.0)
                     except Exception:
                         f_live = 0.0
                 f_entry = float(finfo['entry_price'])
